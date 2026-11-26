@@ -58,7 +58,9 @@ Retracting the wish stops the video and leaves no `ffmpeg` behind
 - **Sharing:** a player opened `with source $prog` attaches to the
   source already playing the same file on `$prog`, if that clip fits
   in its ring (no new `ffmpeg`). If not, it opens its own source around
-  the time it seeks to, so the two don't fight over the ring.
+  the time it seeks to, so the two don't fight over the ring. A sharing
+  player is silent: an `AudioStream` takes one writer, so only `$prog`'s
+  own player plays the sound.
 
 ## Changing a video while it plays
 
@@ -87,12 +89,18 @@ Retracting the wish stops the video and leaves no `ffmpeg` behind
   so playing forwards again doesn't reopen it.
 - `volume` and `muted` come from the options, or live from `Wish $p
   has video volume $v` and `Wish $p is muted`.
+- If the audio device stops taking samples, a write gives up after 1 s,
+  and later writes are dropped at once until it plays again, so a stuck
+  device costs one wait, not one per frame.
 
 ## Display
 
 - Display options (`width`, `height`, `position`, ...) are passed
   straight to `Wish $p displays image`, so they mean exactly what they
   mean for images.
+- A program can play the same file more than once (with different
+  options). Each frame is tagged `player $id`, and each player draws
+  only its own frames.
 - Changing an option rematches the `When`, so a program that moves or
   resizes its video every frame would restart it every frame. Instead,
   for 80 ms (`VIDEO_WARM_HOLD_NS`) after a player closes, its source,

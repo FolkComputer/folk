@@ -34,7 +34,8 @@
 # `reverse`, `from` and `to` (seconds into the file), `crop` (x y
 # width height, as parts of the picture from 0 to 1), `paused`,
 # `volume`, and `muted`. With `source $prog`, it shares the decoder
-# of the same file playing on $prog, if that clip fits in its ring.
+# of the same file playing on $prog, if that clip fits in its ring, and
+# is silent ($prog's own player plays the sound).
 #
 # Other programs can change a video while it plays,
 # by wishing on the program that plays it. None of these restart it:
@@ -360,9 +361,9 @@ When the image library is /imageLib/ {
             snprintf(imStr, sizeof(imStr),
                      "width {%" PRIu32 "} height {%" PRIu32 "} components {%d} "
                      "bytesPerRow {%" PRIu32 "} uniq {%" PRIu64 "} "
-                     "data {(uint8_t*) 0x%" PRIxPTR "}",
+                     "data {(uint8_t*) 0x%" PRIxPTR "} player {%d}",
                      im.width, im.height, im.components, im.bytesPerRow,
-                     im.uniq, (uintptr_t) im.data);
+                     im.uniq, (uintptr_t) im.data, p->id);
             videoHold(p->frameKey, p->frameTerms, p->frameTermsCount, imStr,
                       destructorNew(videoFreeFrame, im.data));
         }
@@ -512,15 +513,20 @@ When the image library is /imageLib/ {
             ds->framesReadInPass = 0;
             ds->audioFramesInPass = 0;
 
+            // videoSetMuted can turn sound on while this runs; read it once.
+            pthread_mutex_lock(&src->mu);
+            const bool withSound = src->withSound != 0;
+            pthread_mutex_unlock(&src->mu);
+
             int videoPipe[2], soundPipe[2] = {-1, -1}, errPipe[2];
             if (videoPipeCloexec(videoPipe) != 0) { return false; }
-            if (src->withSound && videoPipeCloexec(soundPipe) != 0) {
+            if (withSound && videoPipeCloexec(soundPipe) != 0) {
                 close(videoPipe[0]); close(videoPipe[1]);
                 return false;
             }
             if (videoPipeCloexec(errPipe) != 0) {
                 close(videoPipe[0]); close(videoPipe[1]);
-                if (src->withSound) { close(soundPipe[0]); close(soundPipe[1]); }
+                if (withSound) { close(soundPipe[0]); close(soundPipe[1]); }
                 return false;
             }
             int videoOut = fcntl(videoPipe[1], F_DUPFD_CLOEXEC, 10);
@@ -528,14 +534,14 @@ When the image library is /imageLib/ {
             int errOut = fcntl(errPipe[1], F_DUPFD_CLOEXEC, 10);
             close(errPipe[1]);
             int soundOut = -1;
-            if (src->withSound) {
+            if (withSound) {
                 soundOut = fcntl(soundPipe[1], F_DUPFD_CLOEXEC, 10);
                 close(soundPipe[1]);
             }
-            if (videoOut < 0 || errOut < 0 || (src->withSound && soundOut < 0)) {
+            if (videoOut < 0 || errOut < 0 || (withSound && soundOut < 0)) {
                 close(videoPipe[0]); if (videoOut >= 0) close(videoOut);
                 close(errPipe[0]); if (errOut >= 0) close(errOut);
-                if (src->withSound) { close(soundPipe[0]); if (soundOut >= 0) close(soundOut); }
+                if (withSound) { close(soundPipe[0]); if (soundOut >= 0) close(soundOut); }
                 return false;
             }
 
@@ -573,7 +579,7 @@ When the image library is /imageLib/ {
                 argv[argc++] = "-c:v";
                 argv[argc++] = "ppm";
                 argv[argc++] = "pipe:1";
-                if (src->withSound) {
+                if (withSound) {
                     argv[argc++] = "-map";
                     argv[argc++] = "0:a:0";
                     argv[argc++] = "-af";
@@ -594,7 +600,7 @@ When the image library is /imageLib/ {
             posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
             posix_spawn_file_actions_adddup2(&actions, videoOut, 1);
             posix_spawn_file_actions_adddup2(&actions, errOut, 2);
-            if (src->withSound) { posix_spawn_file_actions_adddup2(&actions, soundOut, 3); }
+            if (withSound) { posix_spawn_file_actions_adddup2(&actions, soundOut, 3); }
             posix_spawnattr_t attr;
             posix_spawnattr_init(&attr);
             sigset_t none; sigemptyset(&none);
@@ -614,17 +620,17 @@ When the image library is /imageLib/ {
             posix_spawn_file_actions_destroy(&actions);
             posix_spawnattr_destroy(&attr);
             close(videoOut); close(errOut);
-            if (src->withSound) { close(soundOut); }
+            if (withSound) { close(soundOut); }
             if (err != 0) {
                 close(videoPipe[0]); close(errPipe[0]);
-                if (src->withSound) { close(soundPipe[0]); }
+                if (withSound) { close(soundPipe[0]); }
                 snprintf(ds->errTail, sizeof(ds->errTail),
                          "video: could not run ffmpeg: %s", strerror(err));
                 return false;
             }
             videoSetNonblock(videoPipe[0]);
             videoSetNonblock(errPipe[0]);
-            if (src->withSound) { videoSetNonblock(soundPipe[0]); }
+            if (withSound) { videoSetNonblock(soundPipe[0]); }
             ds->pid = pid;
             ds->videoFd = videoPipe[0];
             ds->soundFd = soundPipe[0];
@@ -1329,7 +1335,9 @@ When the image library is /imageLib/ {
         static void playerWriteFrameAudio(VideoPlayer* p, int targetFrame,
                                           int rangeStartFrame, int rangeLenFrames,
                                           double rate) {
-            if (!p->src->withSound || rate <= 0.0 || atomic_load(&p->muted)) {
+            // Only the source's owner writes sound: an AudioStream takes one writer.
+            if (!p->isOwnerPlayer || !p->src->withSound || rate <= 0.0 ||
+                atomic_load(&p->muted)) {
                 p->wsolaPrimed = false;
                 return;
             }
@@ -1572,6 +1580,26 @@ When the image library is /imageLib/ {
                         }
                         p->wsolaPrimed = false;
                         nextFrameNs = videoNowNs();
+                    } else if ((lastPaused && !paused && hasPublished) ||
+                               (fabs(rate - lastRate) > 1e-6 && hasPublished)) {
+                        // Unpaused, or rate or direction changed, with the same
+                        // range: go on from the frame on screen, so these edits
+                        // never restart or jump to the start.
+                        double absR = fabs(rate);
+                        double tCur = lastPubFileFrame / 25.0;
+                        if (tCur < fromSec || tCur >= fromSec + lengthSec) {
+                            tCur = fromSec;
+                        }
+                        double off = (rate < 0)
+                            ? (fromSec + lengthSec - 0.04 - tCur)
+                            : (tCur - fromSec);
+                        if (off < 0) off = 0;
+                        uint64_t s = (uint64_t)llround(off * 25.0 / absR);
+                        seqUniq = s;
+                        inPartialCycle = (s > 0);
+                        p->audioSrcSample = (tCur - fromSec) * 48000.0;
+                        p->wsolaPrimed = false;
+                        nextFrameNs = videoNowNs();
                     } else if (lastPaused && !paused) {
                         seqUniq = 0;
                         inPartialCycle = false;
@@ -1644,8 +1672,11 @@ When the image library is /imageLib/ {
                 }
 
                 if (paused) {
-                    double targetT = hasSeek ? seekSec : fromSec;
-                    int targetFrame = (int)llround(targetT * 25.0);
+                    // Paused with no seek: keep the frame on screen (or the
+                    // start of the range, before the first frame).
+                    int targetFrame = hasSeek ? (int)llround(seekSec * 25.0)
+                        : hasPublished ? lastPubFileFrame
+                        : (int)llround(fromSec * 25.0);
                     if (targetFrame < 0) targetFrame = 0;
                     if (totalFrames > 0 && targetFrame >= totalFrames) {
                         targetFrame = totalFrames - 1;
@@ -1905,6 +1936,16 @@ When the image library is /imageLib/ {
             for (int i = 0; i < VIDEO_SOURCES_MAX; i++) {
                 if (videoSources[i] == src) { videoSources[i] = NULL; break; }
             }
+            if (src->reaperRunning) {
+                // A reaper from an earlier warm release is asleep and will
+                // touch src when it wakes, so it must be the one to free it.
+                // src is out of videoSources now, so nobody can take it back
+                // in the meantime; the reaper sees the expired hold and
+                // destroys it.
+                src->warmUntilNs = 0;
+                pthread_mutex_unlock(&videoRegistryMutex);
+                return;
+            }
             pthread_mutex_unlock(&videoRegistryMutex);
             videoSourceDestroyNow(src);
         }
@@ -1922,6 +1963,10 @@ When the image library is /imageLib/ {
 
     # Caches ffprobe results by (filePath, mtime, size) so live option edits
     # never fork a new ffprobe subprocess.
+    $cc proc videoRingMaxMb {} int {
+        return (int)(videoRingMaxBytes() / (1024 * 1024));
+    }
+
     $cc proc videoProbeCacheGet {char* filePath} Jim_Obj* {
         struct stat st;
         if (stat(filePath, &st) != 0) {
@@ -2253,7 +2298,7 @@ When the image library is /imageLib/ {
         }
         if (p != NULL) {
             atomic_store(&p->muted, muted != 0);
-            if (!muted && p->src && !p->src->isCustomArgs) {
+            if (!muted && p->isOwnerPlayer && p->src && !p->src->isCustomArgs) {
                 pthread_mutex_lock(&p->src->mu);
                 if (!p->src->withSound) {
                     p->src->withSound = 1;
@@ -2364,35 +2409,62 @@ When the image library is /imageLib/ {
     }
 
     # Attaches or reuses the persistent AudioStream on `p->src` so live option
-    # handoffs keep the miniaudio ring buffer playing continuously.
+    # handoffs keep the miniaudio ring buffer playing continuously. Only the
+    # player that owns the source plays its sound: an AudioStream takes one
+    # writer, so players that share the source (`with source`) stay silent.
+    $cc code {
+        // Caller holds videoRegistryMutex.
+        static VideoPlayer* videoFindOpenPlayer(int id) {
+            for (int i = 0; i < VIDEO_PLAYERS_MAX; i++) {
+                VideoPlayer* p = videoPlayers[i];
+                if (p && p->id == id && !atomic_load(&p->closing) && p->src) { return p; }
+            }
+            return NULL;
+        }
+    }
     $cc proc videoAttachSourceSound {int id int createIfMissing
                                      void* openFn void* closeFn void* writeSink} void* {
-        void* stream = NULL;
-        pthread_mutex_lock(&videoRegistryMutex);
-        for (int i = 0; i < VIDEO_PLAYERS_MAX; i++) {
-            VideoPlayer* p = videoPlayers[i];
-            if (p && p->id == id && !atomic_load(&p->closing) && p->src) {
-                pthread_mutex_lock(&p->src->mu);
-                if (p->src->audioStream == NULL && createIfMissing) {
-                    VideoAudioOpenFn fn = (VideoAudioOpenFn)openFn;
-                    if (fn != NULL) {
-                        p->src->audioStream = fn(48000, 2);
-                        p->src->audioStreamCloseFn = (VideoAudioCloseFn)closeFn;
-                    }
-                }
-                stream = p->src->audioStream;
-                pthread_mutex_unlock(&p->src->mu);
+        VideoAudioOpenFn open = (VideoAudioOpenFn)openFn;
+        VideoAudioCloseFn close = (VideoAudioCloseFn)closeFn;
 
-                pthread_mutex_lock(&p->sinkMutex);
-                if (stream != NULL) {
-                    p->sink = (VideoSoundSink)writeSink;
-                    p->sinkCtx = stream;
-                }
-                pthread_mutex_unlock(&p->sinkMutex);
-                break;
-            }
+        pthread_mutex_lock(&videoRegistryMutex);
+        VideoPlayer* p = videoFindOpenPlayer(id);
+        bool needOpen = false;
+        if (p && p->isOwnerPlayer) {
+            pthread_mutex_lock(&p->src->mu);
+            needOpen = p->src->audioStream == NULL && createIfMissing && open != NULL;
+            pthread_mutex_unlock(&p->src->mu);
         }
         pthread_mutex_unlock(&videoRegistryMutex);
+
+        // Open the stream with no locks held: audioStreamOpen reports
+        // failure with FOLK_ERROR, which jumps straight back to Tcl.
+        void* opened = needOpen ? open(48000, 2) : NULL;
+
+        void* stream = NULL;
+        pthread_mutex_lock(&videoRegistryMutex);
+        p = videoFindOpenPlayer(id);
+        if (p && p->isOwnerPlayer) {
+            pthread_mutex_lock(&p->src->mu);
+            if (p->src->audioStream == NULL && opened != NULL) {
+                p->src->audioStream = opened;
+                p->src->audioStreamCloseFn = close;
+                opened = NULL;
+            }
+            stream = p->src->audioStream;
+            pthread_mutex_unlock(&p->src->mu);
+
+            pthread_mutex_lock(&p->sinkMutex);
+            if (stream != NULL) {
+                p->sink = (VideoSoundSink)writeSink;
+                p->sinkCtx = stream;
+            }
+            pthread_mutex_unlock(&p->sinkMutex);
+        }
+        pthread_mutex_unlock(&videoRegistryMutex);
+
+        // The player went away, or another call attached a stream first.
+        if (opened != NULL && close != NULL) { close(opened); }
         return stream;
     }
     set videoLib [$cc compile]
@@ -2500,7 +2572,10 @@ When the image library is /imageLib/ {
             expr {$v in {1 true yes on}}
         }}
         set initOptMuted [expr {[apply $boolOpt $options muted 0]}]
-        set canHaveSound [expr {$layout eq "one" && $hasAudio}]
+        # A player with `source` shares another program's decoder and is
+        # silent: that program's own player plays the sound.
+        set canHaveSound [expr {$layout eq "one" && $hasAudio &&
+                                [dict getdef $options source ""] eq ""}]
         set hasSound [expr {!$initOptMuted && $canHaveSound}]
         set totalFrames [expr {$duration > 0 ? int(round($duration * 25.0)) : 0}]
         set maxWidth 640
@@ -2508,9 +2583,8 @@ When the image library is /imageLib/ {
         # Estimate whether the full uncropped clip fits in a single source ring
         # (~26 MB default), so `source` players can share it safely without
         # ring contention on long videos.
-        set ringMb [expr {[info exists ::env(FOLK_VIDEO_RING_MB)] && [string is integer -strict $::env(FOLK_VIDEO_RING_MB)] ? $::env(FOLK_VIDEO_RING_MB) : 26}]
-        if {$ringMb < 4} { set ringMb 4 }
-        if {$ringMb > 256} { set ringMb 256 }
+        # The same size the C ring uses (FOLK_VIDEO_RING_MB, read in C).
+        set ringMb [$videoLib videoRingMaxMb]
         set estFits 0
         if {$layout eq "one" && $totalFrames > 0 && $vw > 0 && $vh > 0} {
             set sw [expr {$vw > $maxWidth ? $maxWidth : $vw}]
@@ -2541,7 +2615,8 @@ When the image library is /imageLib/ {
                     lappend graph "\[$i:v\]scale=-2:240,setsar=1,fps=25\[v$i\]"
                 } else {
                     set d [expr {$i == 0 ? $duration : [lindex [apply $probeMedia $videoLib $f] 0]}]
-                    set d [expr {$d > 0 && $d < 10.0 ? $d : 10.0}]
+                    # Each clip plays whole; 10 s only if ffprobe found no length.
+                    set d [expr {$d > 0 ? $d : 10.0}]
                     set total [expr {$total + $d}]
                     lappend customArgs -t $d -i $f
                     lappend graph "\[$i:v\]scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25\[v$i\]"
@@ -2658,11 +2733,20 @@ When the image library is /imageLib/ {
         $videoLib videoMarkClaimed $id
 
         # Atomically, so that the previous frame stays up until the
-        # next one has been loaded onto the GPU. Keep the player id out
-        # of this pattern: the pattern is the Atomically key, and Folk
-        # has 256 keys for good, so a new key on every start would run
-        # out (test/video-restart.folk).
-        When -atomically $p has video $path frame /im/ {
+        # next one has been loaded onto the GPU. A program can play the
+        # same file more than once (with different options), so each
+        # player draws only its own frames (tagged `player $id`), under
+        # its own Atomically key. The key uses this player's place among
+        # those wishes, not its id: Folk has 256 keys for good, so a new
+        # key on every start would run out (test/video-restart.folk).
+        set sameWishes [lsort -unique [lmap r [Query! /someone/ wishes $p plays video $path with /...o/] {
+            dict get $r o
+        }]]
+        set slot [lsearch -exact $sameWishes $options]
+        if {$slot < 0} { set slot 0 }
+        When -atomicallyWithKey [list video display $p $path $slot] \
+             $p has video $path frame /im/ {
+            if {[dict getdef $im player $id] != $id} { return }
             When $p has video $path player $id display options /dOpts/ {
                 Wish $p displays image $im with {*}$dOpts
             }

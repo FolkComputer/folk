@@ -78,6 +78,25 @@ sleep 4
 set running [ffmpegChildren]
 set busyDuring [$workers longItemsCount]
 set frames [llength [Query! prog has video $clip frame /im/]]
+# Each player draws only its own frames, with its own options: frames
+# are tagged with their player, and every `displays image` wish must
+# pair a frame with the options of the player that made it.
+set optsOf [dict create]
+foreach r [Query! prog has video $clip player /id/ display options /o/] {
+    dict set optsOf [dict get $r id] [dict get $r o]
+}
+set draws 0; set mismatched 0
+for {set i 0} {$i < 10} {incr i} {
+    foreach r [Query! /x/ wishes prog displays image /im/ with /...o/] {
+        incr draws
+        set player [dict getdef [dict get $r im] player {}]
+        if {![dict exists $optsOf $player] ||
+            [dict get $optsOf $player scale] ne [dict get [dict get $r o] scale]} {
+            incr mismatched
+        }
+    }
+    sleep 0.05
+}
 set sound [$fake soundBytesWritten]
 Retract! we should play
 sleep 3
@@ -87,11 +106,13 @@ exec rm -rf $dir
 
 puts "RUNNING: $running (want 2)"
 puts "FRAMES: $frames (want 2)"
+puts "DRAWS: $draws, $mismatched with another player's options (want 0)"
 puts "SOUND BYTES: $sound (want > 0)"
 puts "BUSY WORKERS: $busyDuring (want $busyBefore, as before playing)"
 puts "AFTER RETRACT: $after (want 0)"
 puts "ERRORS: [string trim $errors] (want 0)"
-if {$running == 2 && $frames == 2 && $sound > 0 && $busyDuring == $busyBefore &&
+if {$running == 2 && $frames == 2 && $draws > 0 && $mismatched == 0 &&
+    $sound > 0 && $busyDuring == $busyBefore &&
     $after == 0 && [string trim $errors] == 0} {
     puts "PASS"
     Exit! 0
