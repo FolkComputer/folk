@@ -564,6 +564,79 @@ Retract! volCard wishes vidFluid has video volume 0.35
 Retract! playFluid $prevW $prevPos
 sleep 0.4
 
+# --- Test 9: Pause freezes the frame on screen; resume goes on from it ---
+set dObj [dict get [lindex [Query! the frame differ is /d/] 0] d]
+proc curFrame {p path} {
+    set r [Query! $p has video $path frame /im/]
+    expr {[llength $r] ? [dict get [lindex $r 0] im] : {}}
+}
+Assert! when playPause {
+    Wish vidP plays video $clipShort with muted true
+} with environment [list [list clipShort $clipShort]]
+Assert! playPause
+waitFor {vidP has video $clipShort frame /im/}
+sleep 1.5
+Assert! pauser wishes vidP is paused
+sleep 0.4
+set im1 [curFrame vidP $clipShort]
+sleep 0.6
+set im2 [curFrame vidP $clipShort]
+set startRef [refFrame $clipShort 0.0]
+set dStart [$dObj frameDiff $im2 $startRef]
+check "pause freezes the frame on screen" \
+    [expr {[dict get $im1 uniq] == [dict get $im2 uniq] && $dStart > 1.0}] \
+    "uniq [dict get $im1 uniq] -> [dict get $im2 uniq], diff from the start $dStart (want > 1)"
+Retract! pauser wishes vidP is paused
+sleep 0.25
+set im3 [curFrame vidP $clipShort]
+set dResumeStart [$dObj frameDiff $im3 $startRef]
+set dResume2 [$dObj frameDiff $im3 [refFrame $clipShort 0.2]]
+check "resume goes on, not from the start" \
+    [expr {[dict get $im3 uniq] != [dict get $im2 uniq] && $dResumeStart > 1.0 && $dResume2 > 1.0}] \
+    "diff from 0.0s $dResumeStart, from 0.2s $dResume2 (want both > 1)"
+Retract! playPause
+sleep 0.4
+
+# --- Test 10: A sharing player with sound on stays silent ---
+# Only the source's own player writes to its AudioStream (one writer).
+Assert! when playOwner {
+    Wish vidO plays video $clipShort
+} with environment [list [list clipShort $clipShort]]
+Assert! playOwner
+waitFor {vidO has video $clipShort frame /im/}
+sleep 0.6
+$fakeAudio resetSoundBytes
+sleep 1.0
+set ownerOnly [$fakeAudio soundBytesWritten]
+Assert! when playSharer {
+    Wish vidSh plays video $clipShort with source vidO
+} with environment [list [list clipShort $clipShort]]
+Assert! playSharer
+waitFor {vidSh has video $clipShort frame /im/}
+sleep 0.6
+$fakeAudio resetSoundBytes
+sleep 1.0
+set withSharer [$fakeAudio soundBytesWritten]
+check "sharing player adds no sound writes" \
+    [expr {$ownerOnly > 100000 && $withSharer < $ownerOnly * 1.3 &&
+           [llength [Query! vidSh has video $clipShort audio volume /v/ muted /m/]] == 0}] \
+    "bytes/s owner only $ownerOnly, with sharer $withSharer"
+Retract! playSharer
+Retract! playOwner
+sleep 0.4
+
+# --- Test 11: `then` plays each clip whole (no 10 s cut) ---
+Assert! when playThen {
+    Wish vidT plays video $clip720 with then [list $clipShort] muted true
+} with environment [list [list clip720 $clip720] [list clipShort $clipShort]]
+Assert! playThen
+set rThen [waitFor {vidT plays video $clip720 from /f/ length /l/ at rate /r/}]
+set lenThen [expr {[llength $rThen] ? [dict get [lindex $rThen 0] l] : 0}]
+check "then plays each clip whole" [expr {abs($lenThen - 16.0) < 0.2}] \
+    "length $lenThen s (want 12 + 4 = 16)"
+Retract! playThen
+sleep 0.4
+
 check "all ffmpegs stopped" [expr {[ffmpegChildren] == 0}] "[ffmpegChildren] ffmpegs"
 set errs [Query! /x/ has error /e/ with info /i/]
 check "no errors" [expr {[llength $errs] == 0}] [lmap e $errs {dict get $e e}]

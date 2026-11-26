@@ -74,6 +74,8 @@ Retracting the wish stops the video and leaves no `ffmpeg` behind
 - **Reverse:** walks backwards through the ring. If the clip doesn't
   fit, walking past the oldest frame makes `ffmpeg` seek back
   (`-ss`) and refill the chunk before it.
+- **Pause:** keeps the frame on screen (or shows the `seeks to` frame),
+  and un-pausing goes on from that frame.
 - **Crop:** done in C when a frame is copied out of the (uncropped)
   ring, so cropping never restarts `ffmpeg`, and players that share a
   source each crop their own way.
