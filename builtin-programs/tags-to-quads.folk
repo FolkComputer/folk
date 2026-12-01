@@ -419,8 +419,10 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     set unfreezeThresholdSq [expr {$unfreezeThreshold * $unfreezeThreshold}]
     set unfreezeLength 0.3 ;# in seconds
 
-    When tag /tag/ has detection /det/ on camera $camera at timestamp /timestamp/ &\
-         /tag/ has resolved geometry /geom/ {
+    When /tag/ has resolved geometry /geom/ {
+    # Resolve the tag before registering the atomic rule, so each tag has
+    # its own versions. Keep its drawings until the replacement converges.
+    When -atomically tag $tag has detection /det/ on camera $camera at timestamp /timestamp/ {
 
         package require linalg
         namespace import \
@@ -511,6 +513,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         set quad [$quadLib create $camera $vertices]
 
         Claim tag $tag has quad $quad
+    }
     }
 }
 
