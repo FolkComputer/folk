@@ -243,6 +243,11 @@ When camera /camera/ has width /width/ height /height/ &\
         }
 
         dict for {id det} $latestTagDets {
+            # Publish a more stable/long-lived 'presence' claim here
+            # to use in program and geometry lifetimes, so they don't
+            # have to depend on any individual short-lived detection.
+            Claim -keep 100ms tag $id is present on camera $camera
+
             # We want to not immediately destroy the entire drawlist /
             # downstream statement set from the previous detection (give
             # the new detection some time to converge first).
