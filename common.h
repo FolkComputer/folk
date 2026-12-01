@@ -30,6 +30,18 @@ typedef struct Mutex {
 typedef pthread_mutex_t Mutex;
 #endif
 
+typedef enum MatchCancellationState {
+    // Match is running normally.
+    MATCH_CANCEL_NONE,
+    // A parent of the Match was invalidated, so we want to cancel
+    // it. Sysmon waits for a grace period (in case body execution'll
+    // finish fast, to avoid worker churn) before actually signalling
+    // to terminate the worker.
+    MATCH_CANCEL_REQUESTED,
+    // After the grace period, sysmon sets this, then sends SIGUSR1.
+    MATCH_CANCEL_ALLOW_SIGNAL,
+} MatchCancellationState;
+
 typedef struct ThreadControlBlock {
     int index;
     pid_t _Atomic tid;
@@ -41,11 +53,13 @@ typedef struct ThreadControlBlock {
     WorkQueueItem currentItem;
     Mutex currentItemMutex;
 
-    // Weak MatchRef values, including their existing generation. Updated under
-    // currentItemMutex; read atomically by the cancellation signal handler.
-    uint64_t _Atomic currentMatchRef;
-    bool _Atomic cancellationRequested;
-    uint64_t _Atomic cancellationSignalMatchRef;
+    // The worker keeps the Match acquired while it's running. Other
+    // threads can read currenMatch under currentItemMutex, which also
+    // guards all writes.
+    Match* currentMatch;
+    // Hold currentItemMutex while changing this. The signal handler
+    // reads it atomically.
+    _Atomic MatchCancellationState cancellationState;
 
     // Used for managing the threadpool.
     clockid_t clockid;
@@ -57,8 +71,6 @@ typedef struct ThreadControlBlock {
     bool _Atomic isDeactivated;
     sem_t reactivate;
 
-    // Current match being constructed (if applicable).
-    Match* currentMatch;
     // If running in subscription
     int inSubscription;
 
@@ -72,9 +84,9 @@ extern ThreadControlBlock threads[THREADS_MAX];
 extern int _Atomic threadCount;
 extern __thread ThreadControlBlock* self;
 
-void workerBeginMatch(MatchRef match);
+void workerBeginMatch(Match* match);
 void workerRequestCancellation(int index, MatchRef match);
-void workerCompleteMatch(MatchRef match);
+void workerCompleteMatch(void);
 void workerCancelPending(void);
 
 static inline int64_t timestamp_get(clockid_t clk_id) {

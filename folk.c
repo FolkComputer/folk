@@ -89,8 +89,7 @@ __thread Jim_Interp* interp = NULL;
 // unless sysmon armed cancellation for this worker's current match.
 static void workerCancellationHandler(int signalNumber) {
     if (interp != NULL && self != NULL &&
-        self->currentMatchRef != 0 &&
-        self->cancellationSignalMatchRef == self->currentMatchRef) {
+        self->cancellationState == MATCH_CANCEL_ALLOW_SIGNAL) {
         // Mark this signal pending for Jim to handle during interpreter execution.
         interp->sigmask |= ((jim_wide)1 << signalNumber);
     }
@@ -951,22 +950,21 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         envStackObj = lexicalEnv;
     }
 
+    Match* match;
     if (stmt != NULL) {
         StatementRef parents[] = { whenRef, stmtRef };
 
-        self->currentMatch = dbInsertMatch(db, 2, parents,
-                                           freshAtomically, self->index);
+        match = dbInsertMatch(db, 2, parents, freshAtomically, self->index);
     } else {
         StatementRef parents[] = { whenRef };
-        self->currentMatch = dbInsertMatch(db, 1, parents,
-                                           freshAtomically, self->index);
+        match = dbInsertMatch(db, 1, parents, freshAtomically, self->index);
     }
     // We don't want to hang onto these inflight when running the
     // block. A successfully attached match already owns its inflight count.
     dbInflightDecr(db, when);
     dbInflightDecr(db, stmt);
 
-    if (!self->currentMatch) {
+    if (match == NULL) {
         Jim_DecrRefCount(interp, envStackObj);
         statementRelease(db, when);
         if (stmt != NULL) {
@@ -974,13 +972,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         }
         return;
     }
-    MatchRef current = matchRef(db, self->currentMatch);
-    workerBeginMatch(current);
-    // Retraction may have happened between insertion and publishing the worker
-    // reference. Once published, later removals can request cancellation directly.
-    if (matchIsRemoved(self->currentMatch)) {
-        workerRequestCancellation(self->index, current);
-    }
+    workerBeginMatch(match);
     // make sure this is initialized
     self->inSubscription = false;
 
@@ -991,7 +983,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
 
     int atomicallyVersionsCount;
     AtomicallyVersion* const* atomicallyVersions =
-        matchAtomicallyVersions(self->currentMatch, &atomicallyVersionsCount);
+        matchAtomicallyVersions(match, &atomicallyVersionsCount);
     for (int i = 0; i < atomicallyVersionsCount; i++) {
         dbAtomicallyVersionInflightDecr(db, atomicallyVersions[i]);
     }
@@ -999,10 +991,9 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
     statementRelease(db, when);
     if (stmt != NULL) { statementRelease(db, stmt); }
 
-    workerCompleteMatch(current);
-    matchCompleted(self->currentMatch);
-    matchRelease(db, self->currentMatch);
-    self->currentMatch = NULL;
+    workerCompleteMatch();
+    matchCompleted(match);
+    matchRelease(db, match);
 
     if (error == JIM_ERR) {
         Jim_MakeErrorMessage(interp);
@@ -1031,7 +1022,6 @@ static void runSubscribeBlock(StatementRef subscribeRef, Clause* subscribePatter
     Clause* subscribeClause = statementClause(subscribeStmt);
     assert(subscribeClause->nTerms >= 5);
 
-    self->currentMatch = NULL;
     self->inSubscription = true;
 
     // key x was pressed
@@ -1420,7 +1410,6 @@ void workerRun(WorkQueueItem item) {
         FATAL("workerRun: Unknown work item op: %d\n", item.op);
     }
 
-    workerCompleteMatch((MatchRef){.val = self->currentMatchRef});
     mutexLock(&self->currentItemMutex);
     self->currentItemStartTimestamp = 0;
     self->currentItem = (WorkQueueItem) { .op = NONE };
@@ -1485,37 +1474,35 @@ void traceItem(char* buf, size_t bufsz, WorkQueueItem item) {
 }
 
 ssize_t unsafe_workQueueSize(WorkQueue* q);
-void workerBeginMatch(MatchRef match) {
+void workerBeginMatch(Match* match) {
     mutexLock(&self->currentItemMutex);
-    self->currentMatchRef = match.val;
-    self->cancellationRequested = false;
-    self->cancellationSignalMatchRef = 0;
+    assert(self->currentMatch == NULL);
+    self->currentMatch = match;
+    // Teardown while the match was still unpublished could not request
+    // cancellation. After publication, teardown takes this same mutex.
+    self->cancellationState = matchIsRemoved(match) ? MATCH_CANCEL_REQUESTED : MATCH_CANCEL_NONE;
     mutexUnlock(&self->currentItemMutex);
 }
 
 void workerRequestCancellation(int index, MatchRef match) {
     ThreadControlBlock* thread = &threads[index];
     mutexLock(&thread->currentItemMutex);
-    if (!matchRefIsNull(match) && thread->currentMatchRef == match.val) {
-        thread->cancellationRequested = true;
+    if (thread->currentMatch != NULL &&
+        matchRef(db, thread->currentMatch).val == match.val &&
+        thread->cancellationState == MATCH_CANCEL_NONE) {
+        thread->cancellationState = MATCH_CANCEL_REQUESTED;
     }
     mutexUnlock(&thread->currentItemMutex);
 }
 
-void workerCompleteMatch(MatchRef match) {
-    if (matchRefIsNull(match)) { return; }
-    ThreadControlBlock* thread = self;
-    mutexLock(&thread->currentItemMutex);
-    bool completed = thread->currentMatchRef == match.val;
-    if (completed) {
-        thread->currentMatchRef = 0;
-        thread->cancellationRequested = false;
-        thread->cancellationSignalMatchRef = 0;
-    }
-    mutexUnlock(&thread->currentItemMutex);
+void workerCompleteMatch(void) {
+    mutexLock(&self->currentItemMutex);
+    self->cancellationState = MATCH_CANCEL_NONE;
+    self->currentMatch = NULL;
+    mutexUnlock(&self->currentItemMutex);
     // Signals already handled belong to the completed match; later deliveries
-    // see a cleared reference and are ignored by the handler.
-    if (completed && interp != NULL) {
+    // are ignored unless a later match is itself armed for cancellation.
+    if (interp != NULL) {
         interp->sigmask &= ~((jim_wide)1 << SIGUSR1);
     }
 }
@@ -1524,15 +1511,14 @@ void workerCancelPending(void) {
     for (int i = 0; i < THREADS_MAX; i++) {
         ThreadControlBlock* thread = &threads[i];
         // Only an initialized, running worker can publish a request.
-        if (!thread->cancellationRequested) { continue; }
+        if (thread->cancellationState != MATCH_CANCEL_REQUESTED) { continue; }
         mutexLock(&thread->currentItemMutex);
-        if (thread->cancellationRequested && thread->currentMatchRef != 0 &&
-            thread->cancellationSignalMatchRef == 0 &&
+        if (thread->cancellationState == MATCH_CANCEL_REQUESTED &&
             timestamp_get(CLOCK_MONOTONIC) - thread->currentItemStartTimestamp >= 100000000) {
-            thread->cancellationSignalMatchRef = thread->currentMatchRef;
+            thread->cancellationState = MATCH_CANCEL_ALLOW_SIGNAL;
             int error = pthread_kill(thread->pthread, SIGUSR1);
             if (error != 0) {
-                thread->cancellationSignalMatchRef = 0;
+                thread->cancellationState = MATCH_CANCEL_REQUESTED;
             }
         }
         mutexUnlock(&thread->currentItemMutex);
@@ -1614,9 +1600,6 @@ void workerInit(int index) {
     self->clockid = CLOCK_MONOTONIC;
 /* #endif */
     self->currentItemStartTimestamp = 0;
-    self->currentMatchRef = 0;
-    self->cancellationRequested = false;
-    self->cancellationSignalMatchRef = 0;
     self->index = index;
     self->pthread = pthread_self();
 
@@ -1631,7 +1614,6 @@ void workerInit(int index) {
     interpBoot();
 }
 void workerExit() {
-    workerCompleteMatch((MatchRef){.val = self->currentMatchRef});
     // Need this so that this worker doesn't count as still being
     // alive and count toward the worker cap.
 
