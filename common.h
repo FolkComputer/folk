@@ -30,7 +30,7 @@ typedef struct Mutex {
 typedef pthread_mutex_t Mutex;
 #endif
 
-typedef enum MatchCancellationState {
+typedef enum WorkerCancellationState {
     // There's no cancellation pending for this worker. The worker
     // might be running a Match normally or might just be doing
     // something else.
@@ -48,7 +48,7 @@ typedef enum MatchCancellationState {
     // SIGUSR1. If sending SIGUSR1 fails, then the state is set
     // back to MATCH_CANCEL_REQUESTED.
     MATCH_CANCEL_ALLOW_SIGNAL,
-} MatchCancellationState;
+} WorkerCancellationState;
 
 typedef struct ThreadControlBlock {
     int index;
@@ -67,7 +67,7 @@ typedef struct ThreadControlBlock {
     Match* currentMatch;
     // Hold currentItemMutex while changing this. The signal handler
     // reads it atomically.
-    _Atomic MatchCancellationState cancellationState;
+    _Atomic WorkerCancellationState cancellationState;
 
     // Used for managing the threadpool.
     clockid_t clockid;

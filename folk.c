@@ -85,8 +85,11 @@ void appropriateWorkQueuePush(WorkQueueItem item) {
 // error handling.
 __thread Jim_Interp* interp = NULL;
 
-// SIGUSR1 is reserved for runtime cancellation. Ignore delayed deliveries
-// unless sysmon armed cancellation for this worker's current match.
+// Folk owns the process-wide SIGUSR1 handler. Jim restores saved handlers
+// when an interpreter is freed, which used to let one worker restore SIG_DFL
+// and make the next cancellation kill the process.
+// Forward SIGUSR1 to Jim only when sysmon has armed cancellation for this
+// worker's current match, since a signal can arrive after the work changes.
 static void workerCancellationHandler(int signalNumber) {
     if (interp != NULL && self != NULL &&
         self->cancellationState == MATCH_CANCEL_ALLOW_SIGNAL) {
