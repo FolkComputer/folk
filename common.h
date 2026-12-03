@@ -31,14 +31,22 @@ typedef pthread_mutex_t Mutex;
 #endif
 
 typedef enum MatchCancellationState {
-    // Match is running normally.
+    // There's no cancellation pending for this worker. The worker
+    // might be running a Match normally or might just be doing
+    // something else.
     MATCH_CANCEL_NONE,
-    // A parent of the Match was invalidated, so we want to cancel
-    // it. Sysmon waits for a grace period (in case body execution'll
-    // finish fast, to avoid worker churn) before actually signalling
-    // to terminate the worker.
+    // This worker's currentMatch was invalidated (one of its parents
+    // went away), so we want to cancel the work.
+    //
+    // sysmon waits here for the Match('s work item) to have been
+    // running for some minimal grace period before actually
+    // signalling to terminate the worker. (in the hope that body
+    // execution will finish fast and save us the signal & expensive
+    // worker churn)
     MATCH_CANCEL_REQUESTED,
-    // After the grace period, sysmon sets this, then sends SIGUSR1.
+    // After the grace period, sysmon sets this, then sends
+    // SIGUSR1. If sending SIGUSR1 fails, then the state is set
+    // back to MATCH_CANCEL_REQUESTED.
     MATCH_CANCEL_ALLOW_SIGNAL,
 } MatchCancellationState;
 
@@ -54,8 +62,8 @@ typedef struct ThreadControlBlock {
     Mutex currentItemMutex;
 
     // The worker keeps the Match acquired while it's running. Other
-    // threads can read currenMatch under currentItemMutex, which also
-    // guards all writes.
+    // threads can read currentMatch under currentItemMutex, which
+    // also guards all writes.
     Match* currentMatch;
     // Hold currentItemMutex while changing this. The signal handler
     // reads it atomically.
