@@ -973,8 +973,6 @@ if {[__isTracyEnabled]} {
     proc ::tracy {args} {}
 }
 
-# The runtime owns SIGUSR1 so it can reject stale cancellation signals.
-
 source "lib/python.tcl"
 
 set ::isLaptop [expr {$::tcl_platform(os) eq "darwin" ||
