@@ -33,7 +33,8 @@
 # Besides the image options, a video takes `rate` (0.1 to 16),
 # `reverse`, `from` and `to` (seconds into the file), `crop` (x y
 # width height, as parts of the picture from 0 to 1), `paused`,
-# `volume`, and `muted`. With `source $prog`, it shares the decoder
+# `volume`, `muted`, and `trail` (0 to 32 frames left behind as the
+# video moves). With `source $prog`, it shares the decoder
 # of the same file playing on $prog, if that clip fits in its ring, and
 # is silent ($prog's own player plays the sound).
 #
@@ -48,6 +49,7 @@
 #    Wish $video is paused
 #    Wish $video has video volume 0.5
 #    Wish $video is muted
+#    Wish $video has video trail 8      ;# leaves its last 8 frames behind as it moves
 #
 # Two or more videos play as one picture with
 #
@@ -2011,6 +2013,14 @@ When the image library is /imageLib/ {
         pthread_mutex_unlock(&videoRegistryMutex);
     }
 
+    $cc proc videoCloneImage {Image s int uniq} Image {
+        Image d = imageNew(s.width, s.height, s.components, uniq);
+        if (d.data != NULL && s.data != NULL) {
+            memcpy(d.data, s.data, (size_t)s.bytesPerRow * s.height);
+        }
+        return d;
+    }
+
     # Looks up a shareable live VideoSource owned by `ownerProg` playing
     # `filePath` (whose entire clip fits inside its ring, and with sound if
     # `needSound` is set). Returns source id or 0.
@@ -2505,6 +2515,19 @@ When the image library is /imageLib/ {
         Claim the video sound library is [$cc compile]
     }
 
+    When /p/ has active video /path/ {
+        On unmatch [list apply {{this p path} {
+            Hold! -on $this -key [list video-trail-state $p $path] {}
+            for {set ts 0} {$ts < 32} {incr ts} {
+                Hold! -on $this -key [list video-trail $p $path $ts] {}
+            }
+        }} $this $p $path]
+
+        When -atomically $p has video $path trail slot /tSlot/ image /tIm/ options /tOpts/ {
+            Wish $p displays image $tIm with {*}$tOpts
+        }
+    }
+
     When /someone/ wishes /p/ plays video /path/ with /...options/ {
         # HACK: the short wish above matches this too, with no options
         # (same as in draw/image.folk).
@@ -2715,21 +2738,24 @@ When the image library is /imageLib/ {
         lappend frameKey $id; lappend errorKey $id; lappend statsKey $id
 
         set dispKey [list video-disp $p $path $id]
+        set trailMetaKey [list video-trail-meta $p $path $id]
 
         # Display options are passed straight to `displays image`, so they
         # mean exactly what they mean for images.
         Hold! -on $this -key $dispKey \
             Claim $p has video $path player $id display options $options
 
+        Claim -keep 60ms $p has active video $path
         Claim $p has video $path duration $duration
         Claim $p plays video $path with player $id \
-            -destructor [list apply {{videoLib id this frameKey errorKey statsKey dispKey} {
+            -destructor [list apply {{videoLib id this frameKey errorKey statsKey dispKey trailMetaKey} {
                 $videoLib videoClose $id
                 Hold! -on $this -key [lrange $frameKey 1 end] {}
                 Hold! -on $this -key [lrange $errorKey 1 end] {}
                 Hold! -on $this -key [lrange $statsKey 1 end] {}
                 Hold! -on $this -key $dispKey {}
-            }} $videoLib $id $this $frameKey $errorKey $statsKey $dispKey]
+                Hold! -on $this -key $trailMetaKey {}
+            }} $videoLib $id $this $frameKey $errorKey $statsKey $dispKey $trailMetaKey]
         $videoLib videoMarkClaimed $id
 
         # Atomically, so that the previous frame stays up until the
@@ -2749,6 +2775,50 @@ When the image library is /imageLib/ {
             if {[dict getdef $im player $id] != $id} { return }
             When $p has video $path player $id display options /dOpts/ {
                 Wish $p displays image $im with {*}$dOpts
+            }
+        }
+
+        # Video trails: `Wish $p has video trail $n` or `with trail $n`
+        # keeps a ring of the last $n video frames at their positions.
+        When the collected results for [list /someone/ wishes $p has video trail /n/] are /trailWishes/ {
+            set nTrail [dict getdef $options trail 0]
+            if {[llength $trailWishes] > 0} {
+                set nTrail [dict get [lindex $trailWishes end] n]
+            }
+            if {![string is integer -strict $nTrail] || $nTrail < 0} { set nTrail 0 }
+            if {$nTrail > 32} { set nTrail 32 }
+            if {$nTrail == 0} {
+                Hold! -on $this -key [list video-trail-state $p $path] {}
+            }
+            for {set ts $nTrail} {$ts < 32} {incr ts} {
+                Hold! -on $this -key [list video-trail $p $path $ts] {}
+            }
+            Hold! -on $this -key $trailMetaKey \
+                Claim $p has video $path player $id trail length $nTrail
+        }
+
+        When $p has video $path player $id trail length /nTrail/ {
+            if {$nTrail <= 0} { return }
+            When $p has video $path frame /im/ &\
+                 $p has video $path player $id display options /dOpts/ {
+                set pos [dict getdef $dOpts position {0 0}]
+                set px [expr {[llength $pos] == 2 && [string is double -strict [lindex $pos 0]] ? double([lindex $pos 0]) : 0.0}]
+                set py [expr {[llength $pos] == 2 && [string is double -strict [lindex $pos 1]] ? double([lindex $pos 1]) : 0.0}]
+                set stRows [Query! $p has video $path trail state /st/]
+                set count 0; set nextSlot 0; set lastX -999.0; set lastY -999.0; set seq 0
+                if {[llength $stRows] > 0} {
+                    lassign [dict get [lindex $stRows 0] st] count nextSlot lastX lastY seq
+                }
+                set moved [expr {hypot($px - $lastX, $py - $lastY) >= 0.001}]
+                if {$count >= $nTrail && !$moved} { return }
+                set tSlot [expr {$nextSlot % $nTrail}]
+                incr count; set nextSlot [expr {($tSlot + 1) % $nTrail}]; incr seq
+                Hold! -on $this -key [list video-trail-state $p $path] \
+                    Claim $p has video $path trail state [list $count $nextSlot $px $py $seq]
+                set cIm [$videoLib videoCloneImage $im [expr {800000 + ($seq * 32) + $tSlot}]]
+                Hold! -on $this -key [list video-trail $p $path $tSlot] \
+                    Claim $p has video $path trail slot $tSlot image $cIm options $dOpts \
+                    -destructor [list $imageLib imageFree $cIm]
             }
         }
 

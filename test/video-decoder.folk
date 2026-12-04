@@ -6,7 +6,7 @@
 #    and refills backward chunks accurately via input seek.
 # 4. Audio with |rate| != 1 produces real-time WSOLA samples and mutes when
 #    reversed.
-# 5. Inline size/position changes and live volume/mute cause 0 restarts.
+# 5. Inline size/position changes, trails, and live volume/mute cause 0 restarts.
 
 When { source builtin-programs/image/image-lib.folk }
 When { source builtin-programs/collect.folk }
@@ -498,7 +498,7 @@ for {set t 0} {$t < 60} {incr t} {
 }
 check "cancel window leaks 0 ffmpegs" $drainOk "ffmpegs=[ffmpegChildren]"
 
-# --- Test 8: Inline resize/move and realtime audio ---
+# --- Test 8: Inline resize/move, video trails, and realtime audio ---
 Assert! when playFluid /w/ /pos/ {
     Wish vidFluid plays video $clipShort with width $w position $pos
 } with environment [list [list clipShort $clipShort]]
@@ -532,6 +532,21 @@ check "fluid inline resize+move 0 restarts & advances" \
     [expr {$u1 > $u0 && [llength $stFluid] == 1 && [dict get [lindex $stFluid 0] sp] == 1 &&
            [dict get [lindex $stFluid 0] sk] == 0 && abs($curW - 0.24) < 0.001}] \
     "u0=$u0 u1=$u1 spawns=[dict getdef [lindex $stFluid 0] sp ?] width=$curW"
+
+# Video trails: Wish vidFluid has video trail 4
+Assert! trailCard wishes vidFluid has video trail 4
+set trailOk 0
+for {set t 0} {$t < 60} {incr t} {
+    set slots [Query! vidFluid has video $clipShort trail slot /s/ image /im/ options /o/]
+    if {[llength $slots] == 4} { set trailOk 1; break }
+    sleep 0.04
+}
+check "video trail populates 4 frame slots" $trailOk "slots=[llength [Query! vidFluid has video $clipShort trail slot /s/ image /im/ options /o/]]"
+Retract! trailCard wishes vidFluid has video trail 4
+sleep 0.1
+check "video trail cleans up on retract" \
+    [expr {[llength [Query! vidFluid has video $clipShort trail slot /s/ image /im/ options /o/]] == 0}] \
+    "remaining=[llength [Query! vidFluid has video $clipShort trail slot /s/ image /im/ options /o/]]"
 
 # Realtime audio volume and mute changes with 0 decoder restarts.
 Assert! volCard wishes vidFluid has video volume 0.35
