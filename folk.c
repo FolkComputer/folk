@@ -85,15 +85,22 @@ void appropriateWorkQueuePush(WorkQueueItem item) {
 // error handling.
 __thread Jim_Interp* interp = NULL;
 
-// Folk owns the process-wide SIGUSR1 handler. Jim restores saved handlers
-// when an interpreter is freed, which used to let one worker restore SIG_DFL
-// and make the next cancellation kill the process.
-// Forward SIGUSR1 to Jim only when sysmon has armed cancellation for this
-// worker's current match, since a signal can arrive after the work changes.
+// Folk owns the process-wide SIGUSR1 handler. Jim restores saved
+// handlers when an interpreter is freed, which used to let one worker
+// restore SIG_DFL and make the next cancellation kill the process.
+//
+// Forward SIGUSR1 to Jim only when sysmon has armed cancellation for
+// this worker's current match, since a signal can arrive after the
+// work changes.
 static void workerCancellationHandler(int signalNumber) {
     if (interp != NULL && self != NULL &&
         self->cancellationState == MATCH_CANCEL_ALLOW_SIGNAL) {
-        // Mark this signal pending for Jim to handle during interpreter execution.
+        // Note that this handler is running in interrupt context in
+        // the worker -- the worker is suspended right now -- so
+        // its match is guaranteed not to complete while we're here.
+
+        // Mark this signal pending for Jim to handle during
+        // interpreter execution when it resumes.
         interp->sigmask |= ((jim_wide)1 << signalNumber);
     }
 }
@@ -1503,8 +1510,9 @@ void workerCompleteMatch(void) {
     self->cancellationState = MATCH_CANCEL_NONE;
     self->currentMatch = NULL;
     mutexUnlock(&self->currentItemMutex);
-    // Signals already handled belong to the completed match; later deliveries
-    // are ignored unless a later match is itself armed for cancellation.
+    // Signals already handled belong to the completed match; later
+    // deliveries are ignored unless a later match is itself armed for
+    // cancellation.
     if (interp != NULL) {
         interp->sigmask &= ~((jim_wide)1 << SIGUSR1);
     }
@@ -1513,7 +1521,8 @@ void workerCompleteMatch(void) {
 void workerCancelPending(void) {
     for (int i = 0; i < THREADS_MAX; i++) {
         ThreadControlBlock* thread = &threads[i];
-        // Only an initialized, running worker can publish a request.
+        // Skip this worker if it doesn't have a pending cancellation
+        // request.
         if (thread->cancellationState != MATCH_CANCEL_REQUESTED) { continue; }
         mutexLock(&thread->currentItemMutex);
         if (thread->cancellationState == MATCH_CANCEL_REQUESTED &&
