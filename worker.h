@@ -26,6 +26,10 @@ typedef enum WorkerCancellationState {
     MATCH_CANCEL_ALLOW_SIGNAL,
 } WorkerCancellationState;
 
+// Each worker corresponds to 1 OS thread and 1 Tcl interpreter (and
+// has state in thread-local variables, etc). A worker thread is never
+// used for anything other than running that one worker (if the worker
+// is terminated, the thread also dies / is killed).
 typedef struct ThreadControlBlock {
     int index;
     pid_t _Atomic tid;
@@ -63,14 +67,20 @@ typedef struct ThreadControlBlock {
     int _Atomic _frees;
 } ThreadControlBlock;
 
+// Worker threads.
 #define THREADS_MAX 100
 extern ThreadControlBlock threads[THREADS_MAX];
 extern int _Atomic threadCount;
 extern __thread ThreadControlBlock* self;
 
+// Called from folk.c to report developments in the Match lifecycle
+// from within the worker.
 void workerBeginMatch(Match* match);
-void workerRequestCancellation(int index, MatchRef match);
 void workerCompleteMatch(void);
+// Called from db.c to report that the Match has been invalidated from
+// the outside and we should try to cancel work on it.
+void workerRequestCancellation(int index, MatchRef match);
+// Called from sysmon to try to carry out any pending cancellations.
 void workerCancelPending(void);
 
 void workerInstallCancellationHandler(void);
@@ -88,7 +98,8 @@ extern struct mpmc_queue globalWorkQueue;
 extern _Atomic int globalWorkQueueSize;
 void traceItem(char* buf, size_t bufsz, WorkQueueItem item);
 
-// Implemented by the Folk interpreter for the worker scheduler.
+// Implemented in folk.c -- Tcl/Folk-specific code that runs inside
+// each worker.
 void interpBoot(void);
 void runWorkItem(WorkQueueItem item);
 
