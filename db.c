@@ -19,6 +19,7 @@
 #include "epoch.h"
 #include "sysmon.h"
 #include "db.h"
+#include "worker.h"
 
 #include "vendor/stb_ds.h"
 

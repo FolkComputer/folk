@@ -24,17 +24,16 @@
 #include "common.h"
 #include "epoch.h"
 #include "db.h"
+#include "worker.h"
 
 extern void installLocalStdoutAndStderr(int stdoutfd, int stderrfd);
 
 // TODO: declare these in folk.h or something.
-extern ThreadControlBlock threads[];
 extern Db* db;
 extern void trace(const char* format, ...);
 extern void HoldStatementGlobally(const char *key, double version,
                                   Clause *clause, long keepMs, Destructor* destructor,
                                   const char *sourceFileName, int sourceLineNumber);
-extern void workerReactivateOrSpawn();
 extern void dbGarbageCollectAtomicallys(Db* db, int64_t now);
 
 // How many ms are in each tick? You probably want this to be less
