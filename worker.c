@@ -190,7 +190,7 @@ void workerBeginMatch(Match* match) {
     self->currentMatch = match;
     // Teardown while the match was still unpublished could not request
     // cancellation. After publication, teardown takes this same mutex.
-    self->cancellationState = matchIsRemoved(match) ? MATCH_CANCEL_REQUESTED : MATCH_CANCEL_NONE;
+    self->cancellationState = matchIsAlive(match) ? MATCH_CANCEL_NONE : MATCH_CANCEL_REQUESTED;
     mutexUnlock(&self->currentItemMutex);
 }
 

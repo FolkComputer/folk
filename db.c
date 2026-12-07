@@ -930,9 +930,9 @@ void matchInheritStatementDestructors(Match* match, Statement* stmt) {
     pthread_mutex_unlock(&stmt->destructorSetMutex);
 }
 
-bool matchIsRemoved(Match* match) {
+bool matchIsAlive(Match* match) {
     GenRc state = match->genRc;
-    return !state.alive;
+    return state.alive;
 }
 
 void matchCompleted(Match* match) {
