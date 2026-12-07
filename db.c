@@ -484,17 +484,27 @@ static void listOfEdgeToDefragment(ListEdgeCheckerFn checker, void* checkerArg,
 ////////////////////////////////////////////////////////////
 
 Statement* statementAcquire(Db* db, StatementRef ref) {
-    if (ref.idx == 0) { return NULL; }
+    if (statementRefIsNull(ref) || ref.idx >= sizeof(db->statementPool) / sizeof(db->statementPool[0])) {
+        return NULL;
+    }
 
     Statement* s = &db->statementPool[ref.idx];
+    GenRc genRc = s->genRc;
+    if (!genRc.alive && genRc.rc == 0) { return NULL; }
+
     if (genRcAcquire(&s->genRc, ref.gen)) {
         return s;
     }
     return NULL;
 }
 Statement* statementUnsafeGet(Db* db, StatementRef ref) {
-    if (ref.idx == 0) { return NULL; }
-    return &db->statementPool[ref.idx];
+    if (statementRefIsNull(ref) || ref.idx >= sizeof(db->statementPool) / sizeof(db->statementPool[0])) {
+        return NULL;
+    }
+
+    Statement* stmt = &db->statementPool[ref.idx];
+    GenRc genRc = stmt->genRc;
+    return genRc.gen == ref.gen && genRc.rc > 0 ? stmt : NULL;
 }
 
 static void statementDestroy(Statement* stmt);

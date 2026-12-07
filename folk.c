@@ -30,6 +30,12 @@
 #include "output-redirection.h"
 
 #define FATAL(...) do { dprintf(realStderr, __VA_ARGS__); exit(1); } while(0)
+#define ENSURE(condition) do { \
+    if (!(condition)) { \
+        Jim_SetResultString(interp, "Expected " #condition, -1); \
+        return JIM_ERR; \
+    } \
+} while (0)
 
 #include "block-stats.h"
 
@@ -221,17 +227,14 @@ static int AssertFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
 
     return (JIM_OK);
 }
-static bool parseStatementRef(Jim_Obj* obj, StatementRef* ref) {
-    const char* text = Jim_String(obj);
+bool parseStatementRef(Jim_Obj* obj, StatementRef* ref) {
+    int length;
+    const char* text = Jim_GetString(obj, &length);
     long long idx, gen;
-    if (sscanf(text, "s%10lld:%11lld", &idx, &gen) != 2 ||
+    int consumed = -1;
+    if (sscanf(text, "s%10lld:%11lld%n", &idx, &gen, &consumed) != 2 ||
+        consumed != length ||
         idx <= 0 || idx > UINT32_MAX || gen < 0 || gen > INT32_MAX) {
-        return false;
-    }
-
-    char canonical[32];
-    int length = snprintf(canonical, sizeof(canonical), "s%lld:%lld", idx, gen);
-    if (Jim_Length(obj) != length || memcmp(text, canonical, length) != 0) {
         return false;
     }
 
@@ -305,7 +308,7 @@ void HoldStatementGlobally(const char *key, double version,
     }
 }
 static int HoldStatementGloballyFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 8 || argc == 9);
+    ENSURE(argc == 8 || argc == 9);
 
     const char* sourceFileName;
     long sourceLineNumber;
@@ -394,7 +397,7 @@ static StatementRef Say(Clause* clause, long keepMs,
 }
 
 static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc >= 7);
+    ENSURE(argc >= 7);
     Clause* clause = jimObjsToClause(argc - 6, argv + 6);
     AtomicallyVersion** atomicallyVersions = NULL;
 
@@ -454,7 +457,7 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 }
 
 static int DestructorFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     if (self->inSubscription) {
         Jim_SetResultString(interp, "Cannot create destructor in a subscribe block", -1);
         return JIM_ERR;
@@ -468,7 +471,7 @@ static int DestructorFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
 
 static void Notify(Clause* toNotify);
 static int NotifyFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc >= 2);
+    ENSURE(argc >= 2);
 
     Clause* toNotify = jimObjsToClause(argc - 1, argv + 1);
     Notify(toNotify);
@@ -523,7 +526,7 @@ Jim_Obj* QuerySimple(bool isAtomically, Clause* pattern) {
 }
 
 static int QuerySimpleFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc >= 3);
+    ENSURE(argc >= 3);
 
     int isAtomically;
     if (Jim_GetBoolean(interp, argv[1], &isAtomically) != JIM_OK) {
@@ -544,10 +547,10 @@ static int QuerySimpleFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
 }
 
 static int StatementAcquireFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
 
     StatementRef ref;
-    assert(sscanf(Jim_String(argv[1]), "s%d:%d", &ref.idx, &ref.gen) == 2);
+    ENSURE(parseStatementRef(argv[1], &ref));
 
     if (statementAcquire(db, ref) == NULL) {
         Jim_SetResultString(interp, "Unable to acquire statement.", -1);
@@ -556,22 +559,24 @@ static int StatementAcquireFunc(Jim_Interp *interp, int argc, Jim_Obj *const *ar
     return JIM_OK;
 }
 static int __statementIsAliveFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     StatementRef ref;
     Jim_SetResultBool(interp, parseStatementRef(argv[1], &ref) && statementIsAlive(db, ref));
     return JIM_OK;
 }
 static int StatementReleaseFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
 
     StatementRef ref;
-    assert(sscanf(Jim_String(argv[1]), "s%d:%d", &ref.idx, &ref.gen) == 2);
+    ENSURE(parseStatementRef(argv[1], &ref));
 
-    statementRelease(db, statementUnsafeGet(db, ref));
+    Statement* stmt = statementUnsafeGet(db, ref);
+    ENSURE(stmt != NULL);
+    statementRelease(db, stmt);
     return JIM_OK;
 }
 static int CurrentMatchInheritStatementDestructorsFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
 
     if (self->currentMatch == NULL) {
         Jim_SetResultString(interp, "Cannot inherit statement destructors without a current match.", -1);
@@ -579,7 +584,7 @@ static int CurrentMatchInheritStatementDestructorsFunc(Jim_Interp *interp, int a
     }
 
     StatementRef ref;
-    assert(sscanf(Jim_String(argv[1]), "s%d:%d", &ref.idx, &ref.gen) == 2);
+    ENSURE(parseStatementRef(argv[1], &ref));
 
     Statement* stmt = statementAcquire(db, ref);
     if (stmt == NULL) {
@@ -592,7 +597,7 @@ static int CurrentMatchInheritStatementDestructorsFunc(Jim_Interp *interp, int a
     return JIM_OK;
 }
 static int __statementOfCurrentMatchSourceInfoFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 1);
+    ENSURE(argc == 1);
     StatementRef stmtRef = STATEMENT_REF_NULL;
     mutexLock(&self->currentItemMutex);
     if (self->currentItem.op == RUN_WHEN) {
@@ -624,7 +629,7 @@ static int __statementOfCurrentMatchSourceInfoFunc(Jim_Interp *interp, int argc,
 }
 
 static int __scanVariableFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     char varName[100];
     int len; const char* s = Jim_GetString(argv[1], &len);
     Term* potentialVarTerm = termNew(s, len);
@@ -637,17 +642,17 @@ static int __scanVariableFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv
     return JIM_OK;
 }
 static int __variableNameIsNonCapturingFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     Jim_SetResultBool(interp, trieVariableNameIsNonCapturing(Jim_String(argv[1])));
     return JIM_OK;
 }
 static int __startsWithDollarSignFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     Jim_SetResultBool(interp, Jim_String(argv[1])[0] == '$');
     return JIM_OK;
 }
 static int __currentMatchRefFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 1);
+    ENSURE(argc == 1);
     if (self->currentMatch == NULL) {
         Jim_SetEmptyResult(interp);
         return JIM_OK;
@@ -659,7 +664,7 @@ static int __currentMatchRefFunc(Jim_Interp *interp, int argc, Jim_Obj *const *a
     return JIM_OK;
 }
 static int __currentWhenRefFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 1);
+    ENSURE(argc == 1);
     StatementRef ref = STATEMENT_REF_NULL;
     mutexLock(&self->currentItemMutex);
     if (self->currentItem.op == RUN_WHEN) {
@@ -677,9 +682,9 @@ static int __currentWhenRefFunc(Jim_Interp *interp, int argc, Jim_Obj *const *ar
     return JIM_OK;
 }
 static int __statementIncompleteChildMatchesCountFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     StatementRef ref;
-    assert(sscanf(Jim_String(argv[1]), "s%d:%d", &ref.idx, &ref.gen) == 2);
+    ENSURE(parseStatementRef(argv[1], &ref));
     Statement* stmt = statementAcquire(db, ref);
     if (stmt == NULL) {
         Jim_SetResultInt(interp, 0);
@@ -690,7 +695,7 @@ static int __statementIncompleteChildMatchesCountFunc(Jim_Interp *interp, int ar
     return JIM_OK;
 }
 static int __whenOfCurrentMatchIncompleteChildMatchesCountFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 1);
+    ENSURE(argc == 1);
     StatementRef whenRef = STATEMENT_REF_NULL;
     mutexLock(&self->currentItemMutex);
     if (self->currentItem.op == RUN_WHEN) {
@@ -735,7 +740,7 @@ static int __threadIdFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
 }
 
 static int __currentAtomicallyVersionFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 1);
+    ENSURE(argc == 1);
     Jim_Obj* versionsList = Jim_NewListObj(interp, NULL, 0);
     int count = 0;
     AtomicallyVersion* const* versions = self->currentMatch == NULL ? NULL :
@@ -760,7 +765,7 @@ static int setpgrpFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     }
 }
 static int exitFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    assert(argc == 2);
+    ENSURE(argc == 2);
     long exitCode; Jim_GetLong(interp, argv[1], &exitCode);
 
     // Use _exit to skip atexit handlers and avoid crashing threads
