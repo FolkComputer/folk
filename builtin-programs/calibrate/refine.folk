@@ -10,6 +10,11 @@ fn configCcWithLibapriltag
 
 # From https://courses.cs.duke.edu/cps274/fall13/notes/rodrigues.pdf:
 fn rotationMatrixToRotationVector {R} {
+    package require linalg
+    namespace import ::math::linearalgebra::add ::math::linearalgebra::sub \
+        ::math::linearalgebra::scale ::math::linearalgebra::transpose \
+        ::math::linearalgebra::getelem ::math::linearalgebra::getcol \
+        ::math::linearalgebra::norm ::math::linearalgebra::mkIdentity
     set A [scale 0.5 [sub $R [transpose $R]]]
     set rho [list [getelem $A 2 1] \
                  [getelem $A 0 2] \
@@ -46,6 +51,11 @@ fn rotationMatrixToRotationVector {R} {
 }
 
 fn rotationVectorToRotationMatrix {r} {
+    package require linalg
+    namespace import ::math::linearalgebra::add ::math::linearalgebra::scale \
+        ::math::linearalgebra::matmul ::math::linearalgebra::transpose \
+        ::math::linearalgebra::getelem ::math::linearalgebra::norm \
+        ::math::linearalgebra::mkIdentity
     set theta [norm $r]
     if {abs($theta) < 0.0001} {
         return [mkIdentity 3]
