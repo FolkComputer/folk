@@ -973,8 +973,6 @@ if {[__isTracyEnabled]} {
     proc ::tracy {args} {}
 }
 
-signal handle SIGUSR1
-
 source "lib/python.tcl"
 
 set ::isLaptop [expr {$::tcl_platform(os) eq "darwin" ||

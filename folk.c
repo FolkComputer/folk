@@ -5,12 +5,12 @@
 #include <pthread.h>
 #include <string.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <setjmp.h>
-#include <sys/syscall.h>
-#include <fcntl.h>
+#include <sched.h>
 
 #if __has_include ("tracy/TracyC.h")
 #include "tracy/TracyC.h"
@@ -21,79 +21,21 @@
 #define STB_DS_IMPLEMENTATION
 #include "vendor/stb_ds.h"
 
-#include "vendor/c11-queues/mpmc_queue.h"
-
 #include "epoch.h"
 #include "db.h"
 #include "common.h"
 #include "sysmon.h"
+#include "worker.h"
 #include "output-redirection.h"
 
 #define FATAL(...) do { dprintf(realStderr, __VA_ARGS__); exit(1); } while(0)
 
 #include "block-stats.h"
 
-ThreadControlBlock threads[THREADS_MAX];
-int _Atomic threadCount;
-__thread ThreadControlBlock* self;
-// helper function to get self from LLDB:
-ThreadControlBlock* getSelf() { return self; }
-
-struct mpmc_queue globalWorkQueue;
-_Atomic int globalWorkQueueSize;
-void globalWorkQueueInit() {
-    mpmc_queue_init(&globalWorkQueue, 16384, &memtype_heap);
-    globalWorkQueueSize = 0;
-}
-void traceItem(char* buf, size_t bufsz, WorkQueueItem item);
-void globalWorkQueuePush(WorkQueueItem item) {
-    WorkQueueItem* pushee = malloc(sizeof(item));
-    *pushee = item;
-    if (!mpmc_queue_push(&globalWorkQueue, pushee)) {
-        while (mpmc_queue_available(&globalWorkQueue)) {
-            WorkQueueItem* x;
-            mpmc_queue_pull(&globalWorkQueue, (void **)&x);
-            char s[1000]; traceItem(s, 1000, *x);
-            dprintf(realStderr, "(%.200s)\n", s);
-        }
-        FATAL("globalWorkQueuePush: failed\n");
-    }
-    globalWorkQueueSize++;
-}
-WorkQueueItem globalWorkQueueTake() {
-    WorkQueueItem ret = { .op = NONE };
-    if (globalWorkQueueSize > 0) {
-        WorkQueueItem* pullee;
-        if (mpmc_queue_pull(&globalWorkQueue, (void **)&pullee)) {
-            globalWorkQueueSize--;
-            ret = *pullee;
-            free(pullee);
-        }
-    }
-    return ret;
-}
-
-void appropriateWorkQueuePush(WorkQueueItem item) {
-    if (self) {
-        workQueuePush(self->workQueue, item);
-        return;
-    }
-    globalWorkQueuePush(item);
-}
-
 // These are used by dynamically-loaded Tcl-C modules, especially for
 // error handling.
 __thread Jim_Interp* interp = NULL;
 
-// Jim interpreters install and restore process-wide signal handlers. Keep a
-// permanent cancellation handler beneath them so freeing the first interpreter
-// cannot restore SIG_DFL and terminate a different worker on its next cancel.
-static void workerCancellationHandler(int signalNumber) {
-    if (interp != NULL) {
-        // Mark this signal pending for Jim to handle during interpreter execution.
-        interp->sigmask |= ((jim_wide)1 << signalNumber);
-    }
-}
 __thread jmp_buf __onError;
 // __onError can only be set once for one call into C; if it's already
 // set and you try to set it again (maybe because you called a _Cmd
@@ -729,7 +671,7 @@ static int __magicTraceStopIndicatorFunc(Jim_Interp *interp, int argc, Jim_Obj *
     return JIM_OK;
 }
 
-static void interpBoot() {
+void interpBoot(void) {
     interp = Jim_CreateInterp();
     Jim_RegisterCoreCommands(interp);
     Jim_InitStaticExtensions(interp);
@@ -792,8 +734,6 @@ void eval(const char* code) {
 //////////////////////////////////////////////////////////
 // Evaluator
 //////////////////////////////////////////////////////////
-
-void workerExit();
 
 static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
                     const char *sourceFileName, int sourceLineNumber,
@@ -950,22 +890,21 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         envStackObj = lexicalEnv;
     }
 
+    Match* match;
     if (stmt != NULL) {
         StatementRef parents[] = { whenRef, stmtRef };
 
-        self->currentMatch = dbInsertMatch(db, 2, parents,
-                                           freshAtomically, self->index);
+        match = dbInsertMatch(db, 2, parents, freshAtomically, self->index);
     } else {
         StatementRef parents[] = { whenRef };
-        self->currentMatch = dbInsertMatch(db, 1, parents,
-                                           freshAtomically, self->index);
+        match = dbInsertMatch(db, 1, parents, freshAtomically, self->index);
     }
     // We don't want to hang onto these inflight when running the
     // block. A successfully attached match already owns its inflight count.
     dbInflightDecr(db, when);
     dbInflightDecr(db, stmt);
 
-    if (!self->currentMatch) {
+    if (match == NULL) {
         Jim_DecrRefCount(interp, envStackObj);
         statementRelease(db, when);
         if (stmt != NULL) {
@@ -973,6 +912,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         }
         return;
     }
+    workerBeginMatch(match);
     // make sure this is initialized
     self->inSubscription = false;
 
@@ -983,7 +923,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
 
     int atomicallyVersionsCount;
     AtomicallyVersion* const* atomicallyVersions =
-        matchAtomicallyVersions(self->currentMatch, &atomicallyVersionsCount);
+        matchAtomicallyVersions(match, &atomicallyVersionsCount);
     for (int i = 0; i < atomicallyVersionsCount; i++) {
         dbAtomicallyVersionInflightDecr(db, atomicallyVersions[i]);
     }
@@ -991,9 +931,9 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
     statementRelease(db, when);
     if (stmt != NULL) { statementRelease(db, stmt); }
 
-    matchCompleted(self->currentMatch);
-    matchRelease(db, self->currentMatch);
-    self->currentMatch = NULL;
+    workerCompleteMatch();
+    matchCompleted(match);
+    matchRelease(db, match);
 
     if (error == JIM_ERR) {
         Jim_MakeErrorMessage(interp);
@@ -1022,7 +962,6 @@ static void runSubscribeBlock(StatementRef subscribeRef, Clause* subscribePatter
     Clause* subscribeClause = statementClause(subscribeStmt);
     assert(subscribeClause->nTerms >= 5);
 
-    self->currentMatch = NULL;
     self->inSubscription = true;
 
     // key x was pressed
@@ -1335,30 +1274,7 @@ static void Notify(Clause* toNotify) {
     free(query);
 }
 
-void workerRun(WorkQueueItem item) {
-#ifdef TRACY_ENABLE
-    TracyCZoneCtx zone;
-    if (item.op == ASSERT) {
-        TracyCZoneN(ctx, "ASSERT", 1); zone = ctx;
-    } else if (item.op == RETRACT) {
-        TracyCZoneN(ctx, "RETRACT", 1); zone = ctx;
-    } else if (item.op == RUN_WHEN) {
-        TracyCZoneN(ctx, "RUN_WHEN", 1); zone = ctx;
-    } else if (item.op == RUN_SUBSCRIBE) {
-        TracyCZoneN(ctx, "RUN_SUBSCRIBE", 1); zone = ctx;
-    } else if (item.op == EVAL) {
-        TracyCZoneN(ctx, "EVAL", 1); zone = ctx;
-    } else {
-        FATAL("workerRun: Unknown item type\n");
-    }
-#endif
-
-    self->currentItemStartTimestamp = timestamp_get(self->clockid);
-
-    mutexLock(&self->currentItemMutex);
-    self->currentItem = item;
-    mutexUnlock(&self->currentItemMutex);
-
+void runWorkItem(WorkQueueItem item) {
     if (item.op == ASSERT) {
         /* printf("Assert (%s)\n", clauseToString(item.assert.clause)); */
 
@@ -1409,270 +1325,8 @@ void workerRun(WorkQueueItem item) {
         free(code);
 
     } else {
-        FATAL("workerRun: Unknown work item op: %d\n", item.op);
+        FATAL("runWorkItem: Unknown work item op: %d\n", item.op);
     }
-
-    self->currentItemStartTimestamp = 0;
-    mutexLock(&self->currentItemMutex);
-    self->currentItem = (WorkQueueItem) { .op = NONE };
-    mutexUnlock(&self->currentItemMutex);
-
-#ifdef TRACY_ENABLE
-    TracyCZoneEnd(zone);
-#endif
-
-    // Was this work item marked as I/O-blocked by sysmon? If so, then
-    // we'll deactivate this worker thread, because we assume
-    // that sysmon spawned a new thread that's more responsive & we
-    // don't want to overcrowd the CPUs with threads (they'd start
-    // preempting each other and introduce latency).
-    if (self->wasObservedAsBlocked) {
-        self->wasObservedAsBlocked = false;
-        // Donate our entire workqueue before we deactivate.
-        while (true) {
-            WorkQueueItem item = workQueueTake(self->workQueue);
-            if (item.op == NONE) { break; }
-            globalWorkQueuePush(item);
-        }
-
-        self->isDeactivated = true;
-        sem_wait(&self->reactivate);
-        self->isDeactivated = false;
-    }
-}
-
-extern Statement* statementUnsafeGet(Db* db, StatementRef ref);
-void traceItem(char* buf, size_t bufsz, WorkQueueItem item) {
-    int threadIndex = self->index;
-    if (item.op == ASSERT) {
-        snprintf(buf, bufsz, "Assert (%.100s)",
-                 clauseToString(item.assert.clause));
-    } else if (item.op == RETRACT) {
-        snprintf(buf, bufsz, "Retract (%.100s)",
-                 clauseToString(item.retract.pattern));
-    } else if (item.op == RUN_WHEN) {
-        Statement* when = statementAcquire(db, item.runWhen.when);
-        Statement* stmt = statementAcquire(db, item.runWhen.stmt);
-        snprintf(buf, bufsz, "Run when(%.100s) pattern(%.100s) stmt(%.100s)",
-                 when != NULL ? clauseToString(statementClause(when)) : "NULL",
-                 clauseToString(item.runWhen.whenPattern),
-                 stmt != NULL ? clauseToString(statementClause(stmt)) : "NULL");
-        if (when) statementRelease(db, when);
-        if (stmt) statementRelease(db, stmt);
-    } else if (item.op == RUN_SUBSCRIBE) {
-        Statement* subscribe = statementAcquire(db, item.runSubscribe.subscribeRef);
-        snprintf(buf, bufsz, "Run subscribe(%.100s) pattern(%.100s) stmt(%.100s)",
-                 subscribe != NULL ? clauseToString(statementClause(subscribe)) : "NULL",
-                 clauseToString(item.runSubscribe.subscribePattern),
-                 clauseToString(item.runSubscribe.notifyClause));
-        if (subscribe) statementRelease(db, subscribe);
-    } else if (item.op == EVAL) {
-        snprintf(buf, bufsz, "Eval");
-    } else if (item.op == NONE) {
-        snprintf(buf, bufsz, "NONE");
-    } else {
-        snprintf(buf, bufsz, "???");
-    }
-}
-
-ssize_t unsafe_workQueueSize(WorkQueue* q);
-__thread unsigned int seedp;
-WorkQueueItem workerSteal() {
-    int stealee;
-    do {
-        stealee = rand_r(&seedp) % threadCount;
-        if (stealee == self->index) {
-            sched_yield();
-        }
-    } while (stealee == self->index);
-
-    if (threads[stealee].tid == 0 || threads[stealee].workQueue == NULL) {
-        return (WorkQueueItem) { .op = NONE };
-    }
-
-    return workQueueSteal(threads[stealee].workQueue);
-}
-void workerLoop() {
-    int64_t schedtick = 0;
-    for (;;) {
-        schedtick++;
-        if (interp->sigmask & (1 << SIGUSR1)) {
-            // FIXME: I think this signal handler doesn't actually
-            // run.
-            workerExit();
-        }
-
-        WorkQueueItem item = { .op = NONE };
-        if (schedtick % 61 == 0) {
-            item = globalWorkQueueTake();
-        }
-        if (item.op == NONE) {
-            item = workQueueTake(self->workQueue);
-        }
-        if (item.op == NONE) {
-            item = workerSteal();
-        }
-        if (item.op == NONE) {
-            item = globalWorkQueueTake();
-        }
-        if (item.op == NONE) {
-            continue;
-        }
-
-        workerRun(item);
-    }
- die:
-    // Note that our workqueue should be empty at this point.
-    fprintf(stderr, "%d: Die\n", self->index);
-    workerExit();
-}
-void workerInit(int index) {
-    seedp = time(NULL) + index;
-
-    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
-
-    self = &threads[index];
-    if (self->workQueue == NULL) {
-        self->workQueue = workQueueNew();
-        self->currentItem = (WorkQueueItem) { .op = NONE };
-        mutexInit(&self->currentItemMutex);
-
-        self->isDeactivated = false;
-        sem_init(&self->reactivate, 0, 0);
-    }
-
-    epochThreadInit();
-
-/* #ifdef __linux__ */
-/*     if (pthread_getcpuclockid(pthread_self(), &self->clockid)) { */
-/*         perror("workerInit: pthread_getcpuclockid failed"); */
-/*     } */
-/* #else */
-    self->clockid = CLOCK_MONOTONIC;
-/* #endif */
-    self->currentItemStartTimestamp = 0;
-    self->index = index;
-    self->pthread = pthread_self();
-
-    self->_allocs = 0;
-    self->_frees = 0;
-
-#ifdef TRACY_ENABLE
-    char threadName[100]; snprintf(threadName, 100, "folk-worker-%d", index);
-    TracyCSetThreadName(threadName);
-#endif
-
-    interpBoot();
-}
-void workerExit() {
-    // Need this so that this worker doesn't count as still being
-    // alive and count toward the worker cap.
-
-    // Donate any remaining items in our local workQueue to the global
-    // queue. Otherwise they'd be stranded: workerSteal skips workers
-    // whose tid == 0. This matters for self-kill scenarios like a
-    // When body whose Hold!/Say replaces its own match's parent —
-    // reactToNewStatement pushes the follow-up RUN_WHEN onto the
-    // local queue right before SIGUSR1 tears the worker down.
-    if (self->workQueue != NULL) {
-        while (true) {
-            WorkQueueItem item = workQueueTake(self->workQueue);
-            if (item.op == NONE) { break; }
-            globalWorkQueuePush(item);
-        }
-    }
-
-    // No more cancellation can be handled by this exiting interpreter. Its
-    // assoc-data and channel destructors release Python sockets and other fds.
-    sigset_t cancelSignals;
-    sigemptyset(&cancelSignals);
-    sigaddset(&cancelSignals, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &cancelSignals, NULL);
-    if (interp != NULL) {
-        Jim_FreeInterp(interp);
-        interp = NULL;
-    }
-
-    self->tid = 0;
-    epochThreadDestroy();
-
-    pthread_exit(NULL);
-}
-void* workerMain(void* arg) {
-#ifdef __APPLE__
-    pid_t tid = pthread_mach_thread_np(pthread_self());
-#else
-    pid_t tid = gettid();
-#endif
-
-    int threadIndex = -1;
-    int i;
-    for (i = 0; i < THREADS_MAX; i++) {
-        pid_t zero = 0;
-        if (atomic_compare_exchange_weak(&threads[i].tid, &zero, tid)) {
-            threadIndex = i;
-            break;
-        }
-    }
-    if (threadIndex == -1) {
-        FATAL("folk: workerMain: exceeded THREADS_MAX\n");
-    }
-    if (i >= threadCount) {
-        threadCount = i + 1;
-    }
-    /* fprintf(stderr, "thread boot %d (thread count %d)\n", threadIndex, threadCount); */
-    workerInit(threadIndex);
-    workerLoop();
-    return NULL;
-}
-void workerSpawn() {
-    pthread_t th;
-    pthread_create(&th, NULL, workerMain, NULL);
-}
-static void workerInfo(int threadIndex) {
-    if (threadIndex >= threadCount || threads[threadIndex].tid == 0) {
-        /* printf("No thread at index %d\n", threadIndex); */
-        return;
-    }
-    ThreadControlBlock *thread = &threads[threadIndex];
-
-    // Print current operation
-    char opBuf[10000];
-    traceItem(opBuf, sizeof(opBuf), thread->currentItem);
-    printf("Current operation: %s\n", opBuf);
-
-    // Print work queue items
-    WorkQueueItem items[100];
-    int nitems = unsafe_workQueueCopy(items, 100, thread->workQueue);
-    printf("Work queue (%d items):\n", nitems);
-    for (int i = 0; i < nitems; i++) {
-        char itemBuf[10000];
-        traceItem(itemBuf, sizeof(itemBuf), items[i]);
-        printf("  %d: %s\n", i, itemBuf);
-    }
-
-    // Print timing info
-    printf("Current item start timestamp: %" PRId64 "\n", thread->currentItemStartTimestamp);
-
-    int64_t now = timestamp_get(thread->clockid);
-    double elapsed = (double)(now - thread->currentItemStartTimestamp) / 1000.0;
-    printf("Elapsed time: %.3f us\n", elapsed);
-}
-
-void workerReactivateOrSpawn() {
-    int nLivingThreads = 0;
-    for (int i = 0; i < THREADS_MAX; i++) {
-        if (threads[i].tid != 0) {
-            nLivingThreads++;
-            if (threads[i].isDeactivated) {
-                sem_post(&threads[i].reactivate);
-                return;
-            }
-        }
-    }
-    if (nLivingThreads >= THREADS_MAX) { return; }
-    fprintf(stderr, "folk: workerReactivateOrSpawn: Worker spawn\n");
-    workerSpawn();
 }
 
 void *webDebugAllocator(void *ptr, size_t size) {
@@ -1737,19 +1391,12 @@ int main(int argc, char** argv) {
 
     outputRedirectionInit();
 
-    struct sigaction cancellationAction = {0};
-    cancellationAction.sa_handler = workerCancellationHandler;
-    sigemptyset(&cancellationAction.sa_mask);
-    if (sigaction(SIGUSR1, &cancellationAction, NULL) == -1) {
-        FATAL("Could not install worker cancellation handler: %s\n", strerror(errno));
-    }
+    workerInstallCancellationHandler();
 
     // Set up database.
     db = dbNew();
 
-    workQueueInit();
-
-    globalWorkQueueInit();
+    workerInitQueues();
     blockStatsInit();
 
 #ifdef __linux__
@@ -1786,23 +1433,7 @@ int main(int argc, char** argv) {
     sched_setaffinity(0, sizeof(cs), &cs);
 #endif
 
-    threadCount = 1; // i.e., this current thread.
-    // Set up this thread's slot (slot 0) with tid to exclude other
-    // threads from using the slot:
-#ifdef __APPLE__
-    threads[0].tid = pthread_mach_thread_np(pthread_self());
-#else
-    threads[0].tid = gettid();
-#endif
-
-    // Now spawn cpuUsableCount-1 additional workers.
-    for (int i = 0; i < cpuUsableCount - 1; i++) { workerSpawn(); }
-
-    // Now we set up worker 0, which is this main thread itself, which
-    // needs to be an active worker, in case we need to do things like
-    // GLFW that the OS forces to be on the main thread.
-
-    workerInit(0);
+    workerStartPool(cpuUsableCount);
 
     // We run the boot program in a fake context so that it can run
     // When/Claim/Wish right away _and_ is still running on the main

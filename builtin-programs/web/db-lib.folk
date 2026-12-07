@@ -101,10 +101,10 @@ Claim the db library is [apply {{} {
         matchRelease(db, match);
         return ret;
     }
-    $cc proc matchIsAlive {Db* db MatchRef matchRef} int {
+    $cc proc matchRefIsAlive {Db* db MatchRef matchRef} int {
         Match* match = matchAcquire(db, matchRef);
-        GenRc genRc = match->genRc;
-        int alive = genRc.alive;
+        if (match == NULL) { return 0; }
+        int alive = matchIsAlive(match);
         matchRelease(db, match);
         return alive;
     }
