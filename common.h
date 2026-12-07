@@ -2,14 +2,13 @@
 #define COMMON_H
 
 #include <stdio.h>
-#include <semaphore.h>
-#include <errno.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <time.h>
 
 #if __has_include ("tracy/TracyC.h")
 #include "tracy/TracyC.h"
 #endif
-
-#include "workqueue.h"
 
 #ifdef TRACY_ENABLE
 #define TracyCMessageFmt(fmt, ...) do { \
@@ -29,42 +28,6 @@ typedef struct Mutex {
 #else
 typedef pthread_mutex_t Mutex;
 #endif
-
-typedef struct ThreadControlBlock {
-    int index;
-    pid_t _Atomic tid;
-    pthread_t pthread;
-
-    WorkQueue* workQueue;
-
-    // Used for -serially and for profiling & diagnostics.
-    WorkQueueItem currentItem;
-    Mutex currentItemMutex;
-
-    // Used for managing the threadpool.
-    clockid_t clockid;
-    int64_t _Atomic currentItemStartTimestamp;
-    bool _Atomic wasObservedAsBlocked;
-    // We may deactivate (block on semaphore indefinitely) threads if
-    // they got caught on some I/O-bound task and there are enough
-    // non-benched threads to utilize the CPUs.
-    bool _Atomic isDeactivated;
-    sem_t reactivate;
-
-    // Current match being constructed (if applicable).
-    Match* currentMatch;
-    // If running in subscription
-    int inSubscription;
-
-    // FOR DEBUGGING:
-    int _Atomic _allocs;
-    int _Atomic _frees;
-} ThreadControlBlock;
-
-#define THREADS_MAX 100
-extern ThreadControlBlock threads[THREADS_MAX];
-extern int _Atomic threadCount;
-extern __thread ThreadControlBlock* self;
 
 static inline int64_t timestamp_get(clockid_t clk_id) {
     // Returns timestamp in nanoseconds.

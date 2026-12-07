@@ -99,6 +99,7 @@ AtomicallyVersion* const* matchAtomicallyVersions(Match* m, int* count);
 
 void matchAddDestructor(Match* m, Destructor* d);
 
+bool matchIsAlive(Match* m);
 void matchCompleted(Match* m);
 void matchRemoveSelf(Db* db, Match* m);
 
