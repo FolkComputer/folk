@@ -30,7 +30,6 @@ $cc code {
 }
 
 $cc include <pthread.h>
-$cc include <signal.h>
 $cc include <stdio.h>
 $cc include <stdint.h>
 $cc include <stdlib.h>
@@ -162,12 +161,6 @@ $cc code {
         return err;
     }
 
-    // Why audio_init_impl failed. It doesn't call FOLK_ERROR itself: that
-    // jumps straight back to Tcl, past audioInit restoring the signal mask
-    // and unlocking g_state_mtx.
-    static char g_init_err[256];
-    #define AUDIO_INIT_FAIL(...) snprintf(g_init_err, sizeof g_init_err, __VA_ARGS__)
-
     /* Initializes the audio backend and sound group, and starts the reaper thread */
     static bool audio_init_impl(void) {
         ma_result r;
@@ -176,7 +169,7 @@ $cc code {
             r = ma_context_init(NULL, 0, NULL, &g_ctx);
 
             if (r != MA_SUCCESS) {
-                AUDIO_INIT_FAIL("miniaudio: context init failed: %s (%d)\n",
+                FOLK_ERROR("miniaudio: context init failed: %s (%d)\n",
                         ma_result_description(r), (int)r);
 
                 return false;
@@ -192,7 +185,7 @@ $cc code {
             r = ma_engine_init(&cfg, &g_engine);
 
             if (r != MA_SUCCESS) {
-                AUDIO_INIT_FAIL("miniaudio: engine init failed: %s (%d)\n",
+                FOLK_ERROR("miniaudio: engine init failed: %s (%d)\n",
                         ma_result_description(r), (int)r);
                 return false;
             }
@@ -207,7 +200,7 @@ $cc code {
             r = ma_engine_start(&g_engine);
 
             if (r != MA_SUCCESS) {
-                AUDIO_INIT_FAIL("miniaudio: engine start failed: %s (%d)\n",
+                FOLK_ERROR("miniaudio: engine start failed: %s (%d)\n",
                         ma_result_description(r), (int)r);
                 return false;
             }
@@ -219,7 +212,7 @@ $cc code {
             r = ma_sound_group_init(&g_engine, 0, NULL, &g_group);
 
             if (r != MA_SUCCESS) {
-                AUDIO_INIT_FAIL("miniaudio: group init failed: %s (%d)\n",
+                FOLK_ERROR("miniaudio: group init failed: %s (%d)\n",
                         ma_result_description(r), (int)r);
 
                 /* Unwind engine on group failure; context remains for future attempts */
@@ -240,7 +233,7 @@ $cc code {
         int err = reaper_start();
 
         if (err != 0) {
-            AUDIO_INIT_FAIL("audio: reaper thread create failed: %d\n", err);
+            FOLK_ERROR("audio: reaper thread create failed: %d\n", err);
             return false;
         }
 
@@ -249,30 +242,15 @@ $cc code {
 }
 
 $cc proc audioInit {} bool {
-    // Jim's SIGUSR1 handler (used to cancel When blocks) dereferences
-    // a thread-local that is NULL on non-Tcl threads, so miniaudio's
-    // threads must never take a SIGUSR1. Block it while they start,
-    // so that they inherit the mask.
-    //
-    // db.c sends SIGUSR1 with kill() on Linux, which is
-    // process-directed and can land on any thread that doesn't block
-    // it, so keep this mask even if cancellation later moves to
-    // tgkill().
-    sigset_t cancel, old;
-    sigemptyset(&cancel); sigaddset(&cancel, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &cancel, &old);
-
     pthread_mutex_lock(&g_state_mtx);
     bool success = audio_init_impl();
     pthread_mutex_unlock(&g_state_mtx);
-
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
 
     if (success) {
         return true;
     }
 
-    FOLK_ERROR("%s", g_init_err[0] ? g_init_err : "miniaudio: audio init failed\n");
+    FOLK_ERROR("miniaudio: audio init failed\n");
     return false;
 }
 
@@ -364,22 +342,15 @@ $cc proc playSound {char* path} ma_sound* {
 
 # A stream of raw PCM that another program feeds a chunk at a time,
 # mixed with everything else that is playing. (video.folk uses this
-# for a video's soundtrack.)
+# for a video's soundtrack.) One program at a time may use a stream.
 $cc code {
-    // In every open stream, and cleared when it is closed, so that a
-    // write to a closed (freed) stream is caught instead of reading
-    // garbage.
-    #define AUDIO_STREAM_MAGIC 0x41535452u // "ASTR"
-
     typedef struct AudioStream {
-        uint32_t  magic;
         ma_pcm_rb rb;
         ma_sound  snd;
         int       channels;
         bool      started;
-        // The end of a write that wasn't a whole frame (a read can
-        // come back short), kept for the start of the next write so
-        // the samples stay lined up.
+        // The end of a write that wasn't a whole frame, kept for the
+        // start of the next write so the samples stay lined up.
         char      partial[8];
         int       partialLen;
         // Set when a write gave up waiting for room. Until the device
@@ -387,20 +358,6 @@ $cc code {
         // waiting another second.
         bool      stalled;
     } AudioStream;
-
-    // A stream that is open and whole. Writers (video.folk's reader
-    // thread) have no Jim interp, so a bad stream is reported and its
-    // samples dropped, rather than taking the whole process down.
-    static bool audioStreamValid(AudioStream* s) {
-        if (s != NULL && s->magic == AUDIO_STREAM_MAGIC &&
-            s->channels >= 1 && s->channels <= 4) {
-            return true;
-        }
-        fprintf(stderr, "miniaudio: write to a closed or corrupt AudioStream %p"
-                " (magic 0x%x, channels %d), dropping samples\n",
-                (void*) s, s ? s->magic : 0, s ? s->channels : 0);
-        return false;
-    }
 
     // Queues whole frames. Waits while the stream is full, so
     // whoever is writing gets slowed down to the speed of playback.
@@ -416,10 +373,7 @@ $cc code {
                 // audio device is stuck: drop these samples, and drop
                 // the next ones at once until it plays again.
                 if (s->stalled || waitedMs >= 1000) {
-                    if (!s->stalled) {
-                        fprintf(stderr, "miniaudio: audioStreamWrite: stream full for 1s, dropping samples\n");
-                        s->stalled = true;
-                    }
+                    s->stalled = true;
                     return;
                 }
                 usleep(5 * 1000); waitedMs += 5;
@@ -438,8 +392,6 @@ $cc code {
 $cc proc audioStreamOpen {int sampleRate int channels} AudioStream* {
     FOLK_ENSURE(channels >= 1 && channels <= 4); // see AudioStream.partial
     AudioStream* s = calloc(1, sizeof *s);
-    FOLK_ENSURE(s != NULL);
-    s->magic = AUDIO_STREAM_MAGIC;
     s->channels = channels;
 
     // Room for a quarter of a second.
@@ -468,13 +420,10 @@ $cc proc audioStreamSetVolume {AudioStream* s double volume} void {
     ma_sound_set_volume(&s->snd, (float)volume);
 }
 
-# Queues `len` bytes of samples, which can be any number of bytes.
-# Waits while the stream is full. (Also called from C: video.folk's
-# reader thread writes a video's sound with it.) The stream must stay
-# open until the write returns; a write to a closed stream is reported
-# on stderr and dropped.
-$cc proc audioStreamWriteBytes {AudioStream* s char* bytes int len} void {
-    if (!audioStreamValid(s) || len <= 0) { return; }
+# Queues the samples in `pcm`, which can be any number of bytes.
+# Waits while the stream is full.
+$cc proc audioStreamWrite {AudioStream* s Jim_Obj* pcm} void {
+    int len; const char* bytes = Jim_GetString(pcm, &len);
     int frameSize = 2 * s->channels;
 
     if (s->partialLen > 0) {
@@ -501,19 +450,7 @@ $cc proc audioStreamWriteBytes {AudioStream* s char* bytes int len} void {
     }
 }
 
-# Queues the samples in `pcm`, which can be any number of bytes.
-# Waits while the stream is full.
-$cc proc audioStreamWrite {AudioStream* s Jim_Obj* pcm} void {
-    FOLK_ENSURE(s != NULL && s->magic == AUDIO_STREAM_MAGIC);
-    int len; const char* bytes = Jim_GetString(pcm, &len);
-    audioStreamWriteBytes(s, (char*) bytes, len);
-}
-
-# Nobody may be writing to `s` (or write to it again) once this is
-# called.
 $cc proc audioStreamClose {AudioStream* s} void {
-    FOLK_ENSURE(s != NULL && s->magic == AUDIO_STREAM_MAGIC);
-    s->magic = 0;
     ma_sound_stop(&s->snd);
     ma_sound_uninit(&s->snd);
     ma_pcm_rb_uninit(&s->rb);
