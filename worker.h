@@ -86,6 +86,7 @@ void workerCancelPending(void);
 void workerInstallCancellationHandler(void);
 void workerInitQueues(void);
 void workerStartPool(int workerCount);
+void workerReactivateOrSpawn(void);
 void workerLoop(void);
 void workerExit(void);
 
