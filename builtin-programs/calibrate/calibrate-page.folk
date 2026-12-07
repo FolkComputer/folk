@@ -90,10 +90,14 @@ Wish the web server handles route "/calibrate" with hidden true handler {
            completedPairs = results.filter(result => cameras.includes(result.camera) && displays.includes(result.display));
            drawCalibrationGraph();
          });
+         const sessionStatusText = {
+           optimizing: () => fixingUp ? 'Poses collected. Fixing extrinsics…' : 'All poses collected. Jointly optimizing…',
+           complete: () => fixingUp ? 'Calibration fixup complete.' : 'Joint calibration complete.'
+         };
          for (const state of ['optimizing', 'complete']) {
            folk.watchCollected(tcl`/someone/ claims the calibration session /session/ is \${state}`, sessions => {
              if (sessions.some(session => session.session === activeSession)) {
-               document.getElementById('session-progress').textContent = state === 'complete' ? (fixingUp ? 'Calibration fixup complete.' : 'Joint calibration complete.') : (fixingUp ? 'Poses collected. Fixing extrinsics…' : 'All poses collected. Jointly optimizing…');
+               document.getElementById('session-progress').textContent = sessionStatusText[state]();
              }
            });
          }
@@ -267,22 +271,21 @@ Wish the web server handles route "/calibrate" with hidden true handler {
                    alert("Error: You need to type in valid measurements before starting calibration.");
                    return;
                 }
-                const measurements = {
-                  tagSideLength: boardTagSideLengthMm.value + 'mm',
-                  left: boardLeftMm.value + 'mm',
-                  top: boardTopMm.value + 'mm',
-                  bottom: boardBottomMm.value + 'mm'
-                };
-
                 fixingUp = fixup;
                 activeSession = self + ':' + uuidv4();
                 currentPair = null;
                 drawCalibrationGraph();
-                folk.hold('start calibration', fixup ? tcl`
+                const request = fixup ? tcl`
                   Wish to fixup calibration pairs \${selectedPairs} using tag side length \${boardTagSideLengthMm.value} mm in session \${activeSession}
                 ` : tcl`
-                  Wish to collect calibration pairs \${selectedPairs} using measurements \${measurements} in session \${activeSession}
-                `, 'builtin-programs/calibrate/calibrate.folk');
+                  Wish to collect calibration pairs \${selectedPairs} using measurements \${{
+                    tagSideLength: boardTagSideLengthMm.value + 'mm',
+                    left: boardLeftMm.value + 'mm',
+                    top: boardTopMm.value + 'mm',
+                    bottom: boardBottomMm.value + 'mm'
+                  }} in session \${activeSession}
+                `;
+                folk.hold('start calibration', request, 'builtin-programs/calibrate/calibrate.folk');
               });
             </script>
 

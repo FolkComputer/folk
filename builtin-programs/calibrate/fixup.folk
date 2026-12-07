@@ -15,8 +15,6 @@
 #     should be sufficient to re-fix extrinsics for projector +
 #     camera(s).
 
-
-
 # Snapshot the old results before collecting; keep them active until the solve
 # succeeds. The normal session handles pair ordering, cancellation, and saving.
 When /someone/ wishes to fixup calibration pairs /pairs/ using tag side length /sideLength/ mm in session /session/ {
@@ -31,136 +29,106 @@ When /someone/ wishes to fixup calibration pairs /pairs/ using tag side length /
 }
 
 When the pose library is /poseLib/ &\
-     libapriltag has been built with config /configCcWithLibapriltag/ &\
      the calibration model library is /modelLib/ &\
      the calibration matrix library is /matLib/ &\
-     the calibration pose refiner is /refineMono/ with stereo refiner /refineStereo/ {
+     the stereo calibration refiner is /refineStereo/ {
 
-fn configCcWithLibapriltag
-set cc [C]
-$cc extend $poseLib
-configCcWithLibapriltag $cc
-$cc include <apriltag_pose.h>
-$cc include <common/homography.h>
-$cc include <common/matd.h>
-
-# Board-wide homography pose initializer from interactively-refine.folk.
-$cc proc baseEstimateBoardPose {Intrinsics cameraIntrinsics
-                                double cameraWidth double cameraHeight
-                                double[][2] modelTagCorners double[][2] detectedTagCorners
-                                int cornersCount} TagPose {
-    // We'll fill this in with a .H that represents all the corners.
-    apriltag_detection_t det;
-
-    // The normal tag .H homography goes from (+/-1, +/-1) to the
-    // camera-detected tag corners.  We will instead create a
-    // board-wide homography from board meters position to the
-    // camera-detected tag corners.
-    float correspondences[cornersCount][4];
-    for (int i = 0; i < cornersCount; i++) {
-        correspondences[i][0] = modelTagCorners[i][0];
-        correspondences[i][1] = modelTagCorners[i][1];
-
-        double undistortedDetectedTagCorners[2];
-        rescaleAndUndistort(cameraIntrinsics, cameraWidth, cameraHeight,
-                            detectedTagCorners[i],
-                            undistortedDetectedTagCorners);
-        correspondences[i][2] = undistortedDetectedTagCorners[0];
-        correspondences[i][3] = undistortedDetectedTagCorners[1];
+# Rescale saved intrinsics to a target image resolution (since refineStereo
+# operates in the capture pose's pixel space) and backfill missing p1/p2 for
+# calibrations saved before tangential distortion support was added.
+fn rescaleIntrinsics {intrinsics width height} {
+    foreach key {fx cx s} {
+        dict set intrinsics $key [expr {[dict get $intrinsics $key] * double($width) / [dict get $intrinsics width]}]
     }
-    zarray_t correspondencesArr = {
-        .el_sz = sizeof(float[4]), .size = cornersCount, .alloc = cornersCount,
-        .data = (char*) correspondences
-    };
-    det.H = homography_compute(&correspondencesArr,
-                               HOMOGRAPHY_COMPUTE_FLAG_SVD);
-    apriltag_detection_info_t info = {
-        .det = &det,
-        .tagsize = 2.0, // scale factor = 1.0
-        .fx = cameraIntrinsics.fx, .fy = cameraIntrinsics.fy,
-        .cx = cameraIntrinsics.cx, .cy = cameraIntrinsics.cy
-    };
-    apriltag_pose_t pose;
-    estimate_pose_for_tag_homography(&info, &pose);
-
-    matd_destroy(det.H);
-
-    TagPose ret;
-    memcpy(ret.R, pose.R->data, sizeof(ret.R));
-    memcpy(ret.t, pose.t->data, sizeof(ret.t));
-
-    matd_destroy(pose.R);
-    matd_destroy(pose.t);
-    return ret;
-}
-
-set boardLib [$cc compile]
-
-fn fixupIntrinsics {intrinsics width height} {
-    foreach key {fx cx s} { dict set intrinsics $key [expr {[dict get $intrinsics $key] * double($width) / [dict get $intrinsics width]}] }
-    foreach key {fy cy} { dict set intrinsics $key [expr {[dict get $intrinsics $key] * double($height) / [dict get $intrinsics height]}] }
+    foreach key {fy cy} {
+        dict set intrinsics $key [expr {[dict get $intrinsics $key] * double($height) / [dict get $intrinsics height]}]
+    }
     dict set intrinsics width $width
     dict set intrinsics height $height
-    foreach key {p1 p2} { if {![dict exists $intrinsics $key]} { dict set intrinsics $key 0 } }
+    foreach key {p1 p2} {
+        if {![dict exists $intrinsics $key]} { dict set intrinsics $key 0 }
+    }
     return $intrinsics
 }
 
-fn fixupBoardPose {intrinsics modelPoints points} {
-    set pose [$boardLib baseEstimateBoardPose $intrinsics [dict get $intrinsics width] [dict get $intrinsics height] $modelPoints $points [llength $points]]
-    dict set pose modelPoints [lmap point $modelPoints { list {*}$point 0.0 }]
-    dict set pose points $points
-    set result [{*}$refineMono [dict create intrinsics $intrinsics poses [list $pose]] true]
-    return [dict merge [lindex [dict get $result poses] 0] [dict create rmse [dict get $result rmse]]]
-}
-
-fn seedFixup {model tags calibration cameraWidth cameraHeight displayWidth displayHeight} {
+# Build an initial model-to-display homography from the detected printed tags
+# and the existing calibration, so projected tags land near the gaps on the
+# board on the first frame of fixup.
+fn makeInitialHomography {model tags calibration cameraWidth cameraHeight displayWidth displayHeight} {
     package require linalg
     namespace import ::math::linearalgebra::add ::math::linearalgebra::matmul
-    set modelPoints {}; set points {}
+
+    set modelPoints {}; set detectedPoints {}
     dict for {id tag} $tags {
         lappend modelPoints {*}[dict get $model $id p]
-        lappend points {*}[dict get $tag p]
+        lappend detectedPoints {*}[dict get $tag p]
     }
-    set intrinsics [fixupIntrinsics [dict get $calibration camera intrinsics] $cameraWidth $cameraHeight]
-    set pose [fixupBoardPose $intrinsics $modelPoints $points]
-    set pairs [lmap point $modelPoints {
-        set c [add [matmul [dict get $pose R] [list {*}$point 0]] [dict get $pose t]]
-        set p [add [matmul [dict get $calibration R_cameraToProjector] $c] [dict get $calibration t_cameraToProjector]]
-        list {*}$point {*}[$poseLib project [dict get $calibration projector intrinsics] $displayWidth $displayHeight $p]
-    }]
-    return [$matLib estimateHomography $pairs]
-}
-Claim the calibration fixup seed is [fn seedFixup]
+    set cameraIntrinsics [rescaleIntrinsics [dict get $calibration camera intrinsics] $cameraWidth $cameraHeight]
+    set projectorIntrinsics [rescaleIntrinsics [dict get $calibration projector intrinsics] $displayWidth $displayHeight]
 
+    set boardPose [$poseLib baseEstimatePlanarPose $cameraIntrinsics $cameraWidth $cameraHeight 1.0 \
+        $modelPoints $detectedPoints [llength $detectedPoints]]
+    set R [dict get $boardPose R]
+    set t [concat {*}[dict get $boardPose t]]
+
+    # Project each printed model corner through the camera board pose and the
+    # existing camera->projector extrinsics into display pixel coordinates.
+    set modelToDisplayPointPairs [lmap point $modelPoints {
+        set cameraPoint [add [matmul $R [list {*}$point 0]] $t]
+        set projectorPoint [add [matmul [dict get $calibration R_cameraToProjector] $cameraPoint] \
+            [dict get $calibration t_cameraToProjector]]
+        list {*}$point {*}[$poseLib project $projectorIntrinsics $displayWidth $displayHeight $projectorPoint]
+    }]
+    return [$matLib estimateHomography $modelToDisplayPointPairs]
+}
+Claim the calibration fixup initial homography maker is [fn makeInitialHomography]
+
+# Recompute camera->projector extrinsics for each pair from its single collected
+# pose while keeping camera and projector intrinsics fixed.
 fn solveFixup {poseSets calibrations} {
     package require linalg
     namespace import ::math::linearalgebra::matmul ::math::linearalgebra::transpose ::math::linearalgebra::sub
+
     set results {}
     foreach poses $poseSets calibration $calibrations {
         set pose [lindex $poses 0]
         set original $calibration
+
+        # Estimate the board's 3D pose independently in camera space (from
+        # printed tags) and projector space (from projected tags).
         foreach type {camera projector} field {camera display} {
-            set intrinsics [fixupIntrinsics [dict get $calibration $type intrinsics] [dict get $pose ${field}Width] [dict get $pose ${field}Height]]
+            set width [dict get $pose ${field}Width]
+            set height [dict get $pose ${field}Height]
+            set intrinsics [rescaleIntrinsics [dict get $calibration $type intrinsics] $width $height]
             dict set calibration $type intrinsics $intrinsics
-            set modelPoints {}; set points {}
+
+            set modelPoints {}; set imagePoints {}
             dict for {id tag} [dict get $pose tags] {
                 if {$type eq "camera" ? ![$modelLib isPrintedTag $id] : ![$modelLib isProjectedTag $id]} continue
                 foreach corner [dict get $pose model $id p] detected [dict get $tag p] {
                     lappend modelPoints $corner
-                    lappend points [expr {$type eq "camera" ? $detected : [$matLib applyHomography [dict get $pose H_modelToDisplay] $corner]}]
+                    lappend imagePoints [expr {$type eq "camera" ? $detected : [$matLib applyHomography [dict get $pose H_modelToDisplay] $corner]}]
                 }
             }
-            set board [fixupBoardPose $intrinsics $modelPoints $points]
-            dict set calibration $type rmse [dict get $board rmse]
-            dict set calibration $type extrinsics [list [dict create R [dict get $board R] t [dict get $board t]]]
+            set board [$poseLib baseEstimatePlanarPose $intrinsics $width $height 1.0 \
+                $modelPoints $imagePoints [llength $imagePoints]]
+            dict set calibration $type extrinsics [list [dict create R [dict get $board R] t [concat {*}[dict get $board t]]]]
         }
+
+        # Compose T_cameraToProjector = T_projector * T_camera^-1 as the initial
+        # guess, then jointly refine pair and board extrinsics with fixed intrinsics.
         set camera [lindex [dict get $calibration camera extrinsics] 0]
         set projector [lindex [dict get $calibration projector extrinsics] 0]
         set R [matmul [dict get $projector R] [transpose [dict get $camera R]]]
         dict set calibration R_cameraToProjector $R
         dict set calibration t_cameraToProjector [sub [dict get $projector t] [matmul $R [dict get $camera t]]]
+
         set calibration [{*}$refineStereo $modelLib $matLib $poses $calibration]
-        foreach type {camera projector} { dict set calibration $type intrinsics [dict get $original $type intrinsics] }
+
+        # Restore original intrinsics (at their original calibration resolution).
+        foreach type {camera projector} {
+            dict set calibration $type intrinsics [dict get $original $type intrinsics]
+        }
         lappend results $calibration
     }
     return $results

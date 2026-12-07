@@ -299,38 +299,36 @@ $cc proc servoingEstimateTagPose {Intrinsics cameraIntrinsics
     return ret;
 }
 
-$cc proc baseEstimateTagPose {Intrinsics cameraIntrinsics
-                              double cameraWidth double cameraHeight
-                              double tagSize
-                              double[4][2] p0} TagPose {
-    // We'll fill this in with a new .p and .H with
-    // undistorted/rescaled coordinates.
+$cc proc baseEstimatePlanarPose {Intrinsics cameraIntrinsics
+                                 double cameraWidth double cameraHeight
+                                 double modelScale
+                                 double[][2] modelPoints double[][2] detectedPoints
+                                 int pointsCount} TagPose {
+    // Compute a homography from planar model points to undistorted/rescaled
+    // image coordinates, then decompose it into a 3D pose.
     apriltag_detection_t det;
 
-    // We'll fill in the right side of each correspondence in the
-    // loop.
-    float correspondences[4][4] = {
-        {-1.0f, 1.0f, 0, 0},
-        {1.0f, 1.0f, 0, 0},
-        {1.0f, -1.0f, 0, 0},
-        {-1.0f, -1.0f, 0, 0}
-    };
-    for (int i = 0; i < 4; i++) {
+    float correspondences[pointsCount][4];
+    for (int i = 0; i < pointsCount; i++) {
+        correspondences[i][0] = modelPoints[i][0];
+        correspondences[i][1] = modelPoints[i][1];
+
+        double undistorted[2];
         rescaleAndUndistort(cameraIntrinsics, cameraWidth, cameraHeight,
-                            p0[i], det.p[i]);
-        correspondences[i][2] = det.p[i][0];
-        correspondences[i][3] = det.p[i][1];
+                            detectedPoints[i], undistorted);
+        correspondences[i][2] = undistorted[0];
+        correspondences[i][3] = undistorted[1];
     }
 
     zarray_t correspondencesArr = {
-        .el_sz = sizeof(float[4]), .size = 4, .alloc = 4,
+        .el_sz = sizeof(float[4]), .size = pointsCount, .alloc = pointsCount,
         .data = (char*) correspondences
     };
     det.H = homography_compute(&correspondencesArr,
                                HOMOGRAPHY_COMPUTE_FLAG_SVD);
     apriltag_detection_info_t info = {
         .det = &det,
-        .tagsize = tagSize,
+        .tagsize = 2.0 * modelScale,
         .fx = cameraIntrinsics.fx, .fy = cameraIntrinsics.fy,
         .cx = cameraIntrinsics.cx, .cy = cameraIntrinsics.cy
     };
@@ -346,6 +344,17 @@ $cc proc baseEstimateTagPose {Intrinsics cameraIntrinsics
     matd_destroy(pose.R);
     matd_destroy(pose.t);
     return ret;
+}
+
+$cc proc baseEstimateTagPose {Intrinsics cameraIntrinsics
+                              double cameraWidth double cameraHeight
+                              double tagSize
+                              double[4][2] p0} TagPose {
+    double tagCorners[4][2] = {
+        {-1.0, 1.0}, {1.0, 1.0}, {1.0, -1.0}, {-1.0, -1.0}
+    };
+    return baseEstimatePlanarPose(cameraIntrinsics, cameraWidth, cameraHeight,
+                                  tagSize / 2.0, tagCorners, p0, 4);
 }
 
 $cc proc poseDistSq { TagPose p1 TagPose p2 } double {

@@ -295,7 +295,7 @@ $cc proc monoComputeError {double[paramsCount] params} double {
     printf("RMSE: %f\n", rmse);
     return rmse;
 }
-$cc proc monoRefineCalibrationOptimize {double[paramsCount] params int fixedIntrinsics} Jim_Obj* {
+$cc proc monoRefineCalibrationOptimize {double[paramsCount] params} Jim_Obj* {
     setvbuf(stdout, NULL, _IONBF, BUFSIZ);
 
     mp_result result = {0};
@@ -310,17 +310,13 @@ $cc proc monoRefineCalibrationOptimize {double[paramsCount] params int fixedIntr
     printf("Unrefined -----------------\n");
     monoComputeError(paramsCount, params);
 
-    mp_par pars[paramsCount];
-    memset(pars, 0, sizeof(pars));
-    for (int i = 0; i < 8; i++) pars[i].fixed = fixedIntrinsics;
-    int status = mpfit(monoFunc,
+    mpfit(monoFunc,
           // Two pixel-coordinate residuals per observed point:
           MonoPointsCount * 2,
           // Number of parameters to optimize:
           paramsCount,
-          params, pars,
+          params, NULL,
           &config, NULL, &result);
-    FOLK_ENSURE(status > 0);
     printf("Refined -------------------\n");
     double rmse = monoComputeError(paramsCount, params);
 
@@ -574,7 +570,7 @@ set refineLib [$cc compile] ;# takes about a half-second
 # and poses (list of pose dicts). Each pose dict should have
 # modelPoints (list of 3D points) and points (list of 2D points)
 # and R and t. Returns dict with updated intrinsics and poses.
-fn refineMonoCalibration {calibration {fixedIntrinsics false}} {
+fn refineMonoCalibration {calibration} {
     # Load the example data for fitting.
     set poseModelPoints [list]
     set posePoints [list]
@@ -603,7 +599,7 @@ fn refineMonoCalibration {calibration {fixedIntrinsics false}} {
     }
 
     # Do the actual optimization:
-    set refined [$refineLib monoRefineCalibrationOptimize $params [expr {$fixedIntrinsics ? 1 : 0}]]
+    set refined [$refineLib monoRefineCalibrationOptimize $params]
 
     # Unspool the optimization result into the calibration data
     # structure and return that.
@@ -614,7 +610,7 @@ fn refineMonoCalibration {calibration {fixedIntrinsics false}} {
         dict set calibration intrinsics $intrName [set $intrName]
     }
     # HACK: zero out skew.
-    if {!$fixedIntrinsics} { dict set calibration intrinsics s 0.0 }
+    dict set calibration intrinsics s 0.0
 
     set poses [dict get $calibration poses]
     for {set i 0} {$i < [llength $poses]} {incr i} {
@@ -797,7 +793,7 @@ fn refineStereoCalibration {modelLib matLib calibrationPoses calibration} {
     return $calibration
 }
 Claim the calibration refiner is [fn refineCalibration]
-Claim the calibration pose refiner is [fn refineMonoCalibration] with stereo refiner [fn refineStereoCalibration]
+Claim the stereo calibration refiner is [fn refineStereoCalibration]
 
 # Initialize each pair with the existing solver, then optimize all observations
 # together. Intrinsics occur once per physical device in the parameter vector.
