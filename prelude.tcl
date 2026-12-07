@@ -209,7 +209,7 @@ proc Supervise {body} {
     set wrapper {
         set __superviseBody [info source $__superviseBody {*}$__superviseSource]
         set __superviseCode [catch $__superviseBody __superviseResult __superviseOptions]
-        Say -nonatomically __supervise [__currentWhenRef] finished \
+        Say -nonatomically Supervised [__currentWhenRef] returned \
             [list $__superviseCode $__superviseResult $__superviseOptions]
     }
     # Include the enclosing match so concurrent supervisors get distinct rules.
@@ -219,7 +219,7 @@ proc Supervise {body} {
         set rule [SayWithSource {*}$source 0 {} {} when $wrapper with environment $env]
         if {$rule eq ""} { return }
         try -signal {
-            while {![llength [set finished [QuerySimple! false __supervise $rule finished /outcome/]]]} {
+            while {![llength [set finished [QuerySimple! false Supervised $rule returned /outcome/]]]} {
                 if {![__statementIsAlive $rule]} { return }
                 sleep 0.01
             }
