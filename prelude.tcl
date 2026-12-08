@@ -197,6 +197,52 @@ proc evaluateBlock {whenBody envStack} {
     }
 }
 
+# Each attempt runs as a child When, with a snapshot of the caller's
+# environment. Only errors in the body itself are retried, not child errors.
+proc Supervise {body} {
+    set match [__currentMatchRef]
+    if {$match eq "" || [__isInSubscription]} {
+        error "Supervise requires a match outside a subscription"
+    }
+    set source [info source $body]
+    set environment [uplevel captureEnvStack]
+    set wrapper {
+        set __superviseBody [info source $__superviseBody {*}$__superviseSource]
+        set __superviseCode [catch $__superviseBody __superviseResult __superviseOptions]
+        Say -nonatomically Supervised [__currentWhenRef] returned \
+            [list $__superviseCode $__superviseResult $__superviseOptions]
+    }
+    # Include the enclosing match so concurrent supervisors get distinct rules.
+    set env [list {*}$environment [dict create __superviseMatch $match \
+        __superviseBody $body __superviseSource $source]]
+    while true {
+        set rule [SayWithSource {*}$source 0 {} {} when $wrapper with environment $env]
+        if {$rule eq ""} { return }
+        try -signal {
+            while {![llength [set finished [QuerySimple! false Supervised $rule returned /outcome/]]]} {
+                if {![__statementIsAlive $rule]} { return }
+                sleep 0.01
+            }
+            lassign [dict get [lindex $finished 0] outcome] code result options
+        } finally {
+            set retracted [Retract! $rule]
+        }
+        if {!$retracted} { return }
+
+        switch $code {
+            0 - 4 { # Normal completion and continue start another attempt.
+            }
+            1 {
+                puts stderr "Supervise: $result; retrying in one second"
+                sleep 1
+            }
+            2 { return {*}$options $result }
+            3 { return }
+            default { return -code $code $result }
+        }
+    }
+}
+
 proc fn {args} {
     if {[llength $args] == 1} {
         set fnName [lindex $args 0]

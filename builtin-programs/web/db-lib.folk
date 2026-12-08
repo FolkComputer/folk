@@ -6,6 +6,8 @@ Claim the db library is [apply {{} {
     $cc include "vendor/stb_ds.h"
 
     $cc code {
+        extern bool parseStatementRef(Jim_Obj* obj, StatementRef* ref);
+
         typedef struct ListOfEdgeTo {
             size_t capacityEdges;
             size_t nEdges; // This is an estimate.
@@ -31,7 +33,10 @@ Claim the db library is [apply {{} {
     $cc code [lindex [regexp -inline {typedef struct AtomicallyVersion \{.*\} AtomicallyVersion;} $dbC] 0]
     $cc code [lindex [regexp -inline {typedef struct Atomically \{.*\} Atomically;} $dbC] 0]
     $cc code [lindex [regexp -inline {typedef struct Db \{.*\} Db;} $dbC] 0]
-    $cc argtype StatementRef { StatementRef $argname; sscanf(Jim_String($obj), "s%d:%d", &$argname.idx, &$argname.gen); }
+    $cc argtype StatementRef {
+        StatementRef $argname;
+        __ENSURE(parseStatementRef($obj, &$argname));
+    }
     $cc argtype MatchRef { MatchRef $argname; sscanf(Jim_String($obj), "m%d:%d", &$argname.idx, &$argname.gen); }
 
     $cc proc clauseToJimObj {Clause* clause} Jim_Obj* {
