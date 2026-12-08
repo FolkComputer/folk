@@ -1,0 +1,104 @@
+# Headless test for builtin-programs/video.folk. The sound goes to a
+# stub audio library, so no sound card is needed.
+#
+# Needs ffmpeg in PATH.
+
+When { source builtin-programs/image/image-lib.folk }
+When { source builtin-programs/collect.folk }
+set cc [C]
+$cc code {
+    typedef struct AudioStream { int unused; } AudioStream;
+    static AudioStream theStream;
+    static int _Atomic soundBytes;
+}
+$cc proc audioStreamOpen {int r int c} AudioStream* { return &theStream; }
+$cc proc audioStreamSetVolume {AudioStream* s double v} void {}
+$cc proc audioStreamWrite {AudioStream* s Jim_Obj* pcm} void {
+    int len; Jim_GetString(pcm, &len); soundBytes += len;
+}
+$cc proc audioStreamClose {AudioStream* s} void {}
+$cc proc soundBytesWritten {} int { return soundBytes; }
+set fake [$cc compile]
+Claim the audio library is $fake
+When { source builtin-programs/video.folk }
+
+set dir [string trim [exec mktemp -d]]
+set clip $dir/clip.mp4
+exec ffmpeg -nostdin -loglevel quiet \
+    -f lavfi -i testsrc=duration=3:size=320x240:rate=25 \
+    -f lavfi -i sine=frequency=440:duration=3 \
+    -pix_fmt yuv420p -c:a aac -shortest $clip
+
+When we should play /where/ {
+    Wish prog plays video $clip with position $where
+    Wish other plays video $clip with muted true
+}
+proc errors {} { lmap r [Query! /p/ has error /e/ with info /i/] { dict get $r e } }
+
+proc ffmpegs {} { lsort [split [string trim [exec sh -c "pgrep -P [pid] ffmpeg; true"]] "\n"] }
+proc frame {p} {
+    set rows [Query! $p has video /path/ frame /im/]
+    expr {[llength $rows] ? [dict get [lindex $rows 0] im] : {}}
+}
+set ::failed 0
+proc check {what ok} {
+    puts "[expr {$ok ? "ok  " : "FAIL"}] $what"
+    if {!$ok} { set ::failed 1 }
+}
+
+Assert! we should play {0 0}
+sleep 3
+set playing [ffmpegs]
+puts "errors so far: [errors]"
+check "one ffmpeg per playing video" [expr {[llength $playing] == 2}]
+check "frames come in" [expr {[frame prog] ne {} && [frame other] ne {}}]
+check "frames are 320x240" [expr {[dict get [frame prog] width] == 320}]
+check "frames are drawn with the image options" \
+    [expr {[llength [Query! /x/ wishes prog displays image /im/ with position {0 0}]] == 1}]
+check "sound comes in" [expr {[$fake soundBytesWritten] > 0}]
+check "duration is claimed" \
+    [expr {[llength [Query! prog has video $clip duration /d/]] == 1}]
+
+# Moving a video doesn't restart it.
+Assert! we should play {0.1 0}
+Retract! we should play {0 0}
+sleep 1
+check "moving it keeps the same ffmpeg" [expr {[ffmpegs] eq $playing}]
+check "and draws it in the new place" \
+    [expr {[llength [Query! /x/ wishes prog displays image /im/ with position {0.1 0}]] == 1}]
+
+# Other programs change it while it plays.
+Assert! card wishes prog is paused
+sleep 0.5
+set held [frame prog]
+sleep 0.5
+check "paused holds the frame" [expr {[frame prog] eq $held}]
+Assert! card wishes prog seeks to 2.0
+sleep 1
+check "seeking while paused shows another frame" [expr {[frame prog] ne $held}]
+set held [frame prog]
+sleep 0.5
+check "and holds it" [expr {[frame prog] eq $held}]
+Retract! card wishes prog is paused
+Retract! card wishes prog seeks to 2.0
+
+Assert! card wishes prog is cropped to {0.25 0.25 0.5 0.5}
+Assert! card wishes prog is sped up by 2
+Assert! card wishes prog plays from 1.0 to 2.0
+Assert! card wishes prog is reversed
+sleep 3
+check "cropped frames are 160x120" [expr {[dict get [frame prog] width] == 160}]
+set before [frame prog]
+sleep 0.5
+check "still playing (reversed, faster, a range)" [expr {[frame prog] ne $before}]
+check "still one ffmpeg per video" [expr {[llength [ffmpegs]] == 2}]
+
+Retract! we should play {0.1 0}
+sleep 2
+check "retracting leaves no ffmpeg" [expr {[ffmpegs] eq {{}} || [ffmpegs] eq {}}]
+check "and no frame" [expr {[frame prog] eq {}}]
+check "no errors: [errors]" [expr {[errors] eq {}}]
+
+exec rm -rf $dir
+puts [expr {$::failed ? "FAIL" : "PASS"}]
+Exit! $::failed

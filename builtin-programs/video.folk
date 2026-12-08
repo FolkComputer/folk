@@ -1,0 +1,404 @@
+# Plays a video file on a program, like an image.
+# Requires ffmpeg in PATH (e.g. `sudo apt install ffmpeg`).
+#
+# Play ~/folk-data/video/demo.mp4 (or an absolute path, or ~/...):
+#
+#    Wish $this plays video "demo.mp4"
+#    Wish $this plays video "demo.mp4" with width 0.2 position {0.05 0}
+#    Wish $this displays video "demo.mp4" with volume 0.3
+#
+# The options are the same as for `Wish $this displays image`, plus
+# `rate` (0.1 to 16), `reverse`, `from` and `to` (seconds into the
+# file), `crop` (x y width height, as parts of the picture from 0 to
+# 1), `paused`, `volume` and `muted`. Playback loops forever.
+#
+# Other programs can change a video while it plays, by wishing on the
+# program that plays it:
+#
+#    Wish $video is sped up by 2        ;# several of these multiply
+#    Wish $video is reversed
+#    Wish $video plays from 1.5 to 3
+#    Wish $video is cropped to {0.25 0.25 0.5 0.5}
+#    Wish $video seeks to 2.0
+#    Wish $video is paused
+#    Wish $video has video volume 0.5
+#    Wish $video is muted
+#
+# Programs that want the frames themselves can match
+#
+#    When $this has video /path/ frame /im/ { ... }
+#    When $this has video /path/ duration /seconds/ { ... }
+#
+# How it works: each playing video is one ffmpeg process and one Folk
+# worker, which sits in the loop at the bottom of this file for as long
+# as the video plays. Only that worker touches the video, so there are
+# no threads or locks here. Every frame, it reads the wishes above out
+# of the database; when one changes what ffmpeg has to decode (speed,
+# range, crop, seek), it restarts ffmpeg from where the video was.
+
+When /someone/ wishes /p/ plays video /path/ {
+    Wish $p plays video $path with position {0 0}
+}
+When /someone/ wishes /p/ displays video /path/ {
+    Wish $p plays video $path
+}
+When /someone/ wishes /p/ displays video /path/ with /...options/ {
+    Wish $p plays video $path with {*}$options
+}
+
+When /someone/ wishes /p/ plays video /path/ with /...options/ {
+    # HACK: the short wish above matches this too, with no options
+    # (same as in draw/image.folk).
+    if {![info exists options]} { return }
+
+    # Moving or resizing a video changes its options, which rematches
+    # this When. The video itself is wished for separately (and kept
+    # for a moment), so that it plays on through that.
+    Wish -keep 100ms $p decodes video $path
+
+    foreach key {rate reverse from to crop paused volume muted} {
+        set options [dict remove $options $key]
+    }
+    # Atomically, so that the previous frame stays up until the next
+    # one has been loaded onto the GPU.
+    When -atomically $p has video $path frame /im/ {
+        Wish $p displays image $im with {*}$options
+    }
+}
+
+When the image library is /imageLib/ {
+    set cc [C]
+    $cc extend $imageLib
+    if {$::tcl_platform(os) eq "Linux"} { $cc cflags -D_GNU_SOURCE }
+    foreach header {string.h stdlib.h stdbool.h unistd.h fcntl.h errno.h
+                    poll.h signal.h spawn.h time.h sys/wait.h} {
+        $cc include <$header>
+    }
+    $cc code {
+        extern char** environ;
+
+        // One running ffmpeg. Only the worker that opened it uses it.
+        typedef struct Video {
+            pid_t pid;
+            int videoFd, soundFd;
+
+            // The frame being read: its PPM header, then its pixels.
+            char header[32]; int headerLen;
+            Image im; size_t have, need;
+            bool ended;
+            int64_t nextFrameNs;
+
+            // Sound that came in while reading frames.
+            char* sound; int soundLen;
+        } Video;
+
+        static int64_t videoNowNs(void) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+        }
+
+        // A pipe whose read end is ours and whose write end is only for
+        // ffmpeg (on a high fd, so it can't collide with ffmpeg's 0-3).
+        static bool videoPipe(int* readFd, int* writeFd) {
+            int fds[2];
+            if (pipe(fds) != 0) { return false; }
+            *readFd = fds[0];
+            *writeFd = fcntl(fds[1], F_DUPFD_CLOEXEC, 10);
+            close(fds[1]);
+            fcntl(*readFd, F_SETFD, FD_CLOEXEC);
+            return *writeFd >= 0;
+        }
+
+        // false at the end of ffmpeg's output (or if it isn't PPM).
+        static bool videoReadPicture(Video* v) {
+            if (v->need == 0) {
+                // "P6\n<width> <height>\n255\n"
+                char c;
+                ssize_t r = read(v->videoFd, &c, 1);
+                if (r < 0) { return true; }
+                if (r == 0 || v->headerLen >= (int)sizeof(v->header) - 1) { return false; }
+                v->header[v->headerLen++] = c;
+                int lines = 0;
+                for (int i = 0; i < v->headerLen; i++) { lines += v->header[i] == '\n'; }
+                if (lines < 3) { return true; }
+
+                v->header[v->headerLen] = '\0';
+                v->headerLen = 0;
+                int width, height;
+                if (sscanf(v->header, "P6 %d %d 255", &width, &height) != 2 ||
+                    width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+                    return false;
+                }
+                v->im = imageNew(width, height, 3, 0);
+                v->have = 0;
+                v->need = (size_t)width * height * 3;
+                return true;
+            }
+            ssize_t r = read(v->videoFd, v->im.data + v->have, v->need - v->have);
+            if (r > 0) { v->have += r; }
+            return r != 0;
+        }
+
+        static void videoReadSound(Video* v) {
+            v->sound = realloc(v->sound, v->soundLen + 16384);
+            ssize_t r = read(v->soundFd, v->sound + v->soundLen, 16384);
+            if (r > 0) { v->soundLen += r; }
+            if (r == 0) { close(v->soundFd); v->soundFd = -1; }
+        }
+    }
+
+    # Runs `ffmpeg {*}$args`. It should write PPM frames to pipe:1 and,
+    # if `withSound`, 48 kHz stereo s16le sound to pipe:3.
+    $cc proc videoOpen {Jim_Obj* args int withSound} Video* {
+        int argc = Jim_ListLength(interp, args);
+        const char* argv[argc + 2];
+        argv[0] = "ffmpeg";
+        for (int i = 0; i < argc; i++) {
+            argv[i + 1] = Jim_String(Jim_ListGetIndex(interp, args, i));
+        }
+        argv[argc + 1] = NULL;
+
+        int videoIn, videoOut, soundIn = -1, soundOut = -1;
+        FOLK_ENSURE(videoPipe(&videoIn, &videoOut));
+        if (withSound) { FOLK_ENSURE(videoPipe(&soundIn, &soundOut)); }
+
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_adddup2(&actions, videoOut, 1);
+        if (withSound) { posix_spawn_file_actions_adddup2(&actions, soundOut, 3); }
+        // ffmpeg shouldn't start out with a Folk worker's signal mask.
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        sigset_t none; sigemptyset(&none);
+        posix_spawnattr_setsigmask(&attr, &none);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+
+        pid_t pid;
+        int err = posix_spawnp(&pid, "ffmpeg", &actions, &attr, (char* const*)argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attr);
+        close(videoOut);
+        if (withSound) { close(soundOut); }
+        if (err != 0) {
+            close(videoIn);
+            if (withSound) { close(soundIn); }
+            FOLK_ERROR("video: could not run ffmpeg: %s", strerror(err));
+        }
+
+        Video* v = calloc(1, sizeof(Video));
+        v->pid = pid;
+        v->videoFd = videoIn;
+        v->soundFd = soundIn;
+        v->nextFrameNs = videoNowNs();
+        return v;
+    }
+
+    # Waits for the next frame, and until it is time to show it (25
+    # frames a second). The caller owns the frame, which gets `uniq`
+    # to tell it from every other frame. Returns an image
+    # with width 0 if there is no frame: at the end of ffmpeg's output
+    # (see videoEnded), or if a signal interrupted the wait, so that
+    # Tcl gets to handle the signal.
+    $cc proc videoNextFrame {Video* v int uniq} Image {
+        while (true) {
+            bool haveFrame = v->need > 0 && v->have == v->need;
+            int waitMs = -1;
+            if (haveFrame) {
+                int64_t waitNs = v->nextFrameNs - videoNowNs();
+                if (waitNs <= 0) { break; }
+                waitMs = (int)(waitNs / 1000000) + 1;
+            }
+            // Keep reading sound all along, so that ffmpeg never
+            // blocks on its sound pipe while we wait for a picture.
+            struct pollfd fds[2]; int n = 0;
+            if (!haveFrame) { fds[n++] = (struct pollfd) { .fd = v->videoFd, .events = POLLIN }; }
+            if (v->soundFd >= 0) { fds[n++] = (struct pollfd) { .fd = v->soundFd, .events = POLLIN }; }
+            if (poll(fds, n, waitMs) < 0) { return (Image) {0}; }
+            for (int i = 0; i < n; i++) {
+                if (!fds[i].revents) { continue; }
+                if (fds[i].fd == v->videoFd) {
+                    if (!videoReadPicture(v)) { v->ended = true; return (Image) {0}; }
+                } else {
+                    videoReadSound(v);
+                }
+            }
+        }
+        v->nextFrameNs += 40000000;
+        if (videoNowNs() - v->nextFrameNs > 200000000) { v->nextFrameNs = videoNowNs(); }
+
+        Image im = v->im;
+        im.uniq = uniq;
+        v->im = (Image) {0};
+        v->need = 0;
+        return im;
+    }
+    $cc proc videoEnded {Video* v} bool { return v->ended; }
+
+    # The sound that came in since the last call.
+    $cc proc videoTakeSound {Video* v} Jim_Obj* {
+        Jim_Obj* pcm = Jim_NewStringObj(interp, v->sound ? v->sound : "", v->soundLen);
+        v->soundLen = 0;
+        return pcm;
+    }
+
+    $cc proc videoClose {Video* v} void {
+        kill(v->pid, SIGKILL);
+        while (waitpid(v->pid, NULL, 0) < 0 && errno == EINTR) {}
+        close(v->videoFd);
+        if (v->soundFd >= 0) { close(v->soundFd); }
+        free(v->im.data);
+        free(v->sound);
+        free(v);
+    }
+    set videoLib [$cc compile]
+
+    # What the wishes about $p's video add up to right now.
+    fn videoSettings {p path} {
+        set s {rate 1.0 reverse false from 0.0 to {} crop {} seek {}
+               paused false volume 1.0 muted false}
+        foreach r [Query! /someone/ wishes $p plays video $path with /...options/] {
+            set s [dict merge $s [dict getdef $r options {}]]
+        }
+        foreach r [Query! /someone/ wishes $p is sped up by /n/] {
+            dict set s rate [expr {[dict get $s rate] * [dict get $r n]}]
+        }
+        foreach r [Query! /someone/ wishes $p plays from /from/ to /to/] {
+            dict set s from [dict get $r from]; dict set s to [dict get $r to]
+        }
+        foreach r [Query! /someone/ wishes $p is cropped to /crop/] {
+            dict set s crop [dict get $r crop]
+        }
+        foreach r [Query! /someone/ wishes $p seeks to /t/] {
+            dict set s seek [dict get $r t]
+        }
+        foreach r [Query! /someone/ wishes $p has video volume /v/] {
+            dict set s volume [dict get $r v]
+        }
+        if {[llength [Query! /someone/ wishes $p is reversed]]} { dict set s reverse true }
+        if {[llength [Query! /someone/ wishes $p is paused]]} { dict set s paused true }
+        if {[llength [Query! /someone/ wishes $p is muted]]} { dict set s muted true }
+        lmap key {rate reverse from to crop seek paused volume muted} { dict get $s $key }
+    }
+
+    # The ffmpeg arguments to play `file` from `pos` seconds in.
+    fn videoArgs {file pos from to rate reverse crop withSound} {
+        set filters {}; set soundFilters {}
+        if {$from == 0 && $to eq {} && $pos == 0 && !$reverse} {
+            # The whole file: ffmpeg loops it by itself.
+            set input [list -stream_loop -1 -i $file]
+        } elseif {$reverse} {
+            set input [list -ss $from -t [expr {$pos - $from}] -i $file]
+            lappend filters reverse; lappend soundFilters areverse
+        } else {
+            set input [list -ss $pos -i $file]
+            if {$to ne {}} { set input [list -t [expr {$to - $pos}] {*}$input] }
+        }
+        if {[llength $crop] == 4} {
+            lassign $crop x y w h
+            lappend filters "crop=iw*$w:ih*$h:iw*$x:ih*$y"
+        }
+        lappend filters "setpts=PTS/$rate" "scale='min(640,iw)':-2" fps=25
+        # atempo keeps the pitch, and takes 0.5 and up.
+        for {set tempo $rate} {$tempo < 0.5} {set tempo [expr {$tempo * 2}]} {
+            lappend soundFilters atempo=0.5
+        }
+        lappend soundFilters atempo=$tempo
+
+        set args [list -nostdin -loglevel error {*}$input \
+                      -map 0:v:0 -vf [join $filters ,] -f image2pipe -c:v ppm pipe:1]
+        if {$withSound} {
+            lappend args -map 0:a:0 -af [join $soundFilters ,] \
+                -f s16le -ar 48000 -ac 2 pipe:3
+        }
+        return $args
+    }
+
+    # Without audio.folk (no sound card, say), videos play silently.
+    When the collected results for [list the audio library is /audioLib/] are /audioLibs/ &\
+         /someone/ wishes /p/ decodes video /path/ {
+        set file [file join $::env(HOME)/folk-data/video [regsub {^~/} $path "$::env(HOME)/"]]
+        if {![file isfile $file]} {
+            Claim $p has error "video: No video file '$path'" with info {}
+            return
+        }
+        set duration 0.0; set hasSound false
+        catch {
+            set probe [exec ffprobe -v error -show_entries format=duration:stream=codec_type \
+                           -of default=nw=1 $file]
+            regexp {duration=([0-9.]+)} $probe -> duration
+            set hasSound [string match *codec_type=audio* $probe]
+        }
+        Claim $p has video $path duration $duration
+
+        set frameKey [list video $p $path]
+        set video {}; set stream {}
+        try -signal {
+            if {$hasSound && [llength $audioLibs] > 0} {
+                set audioLib [dict get [lindex $audioLibs 0] audioLib]
+                set stream [$audioLib audioStreamOpen 48000 2]
+            }
+            # What ffmpeg is playing, and where in the file it is.
+            set playing {}; set pos 0.0; set frames 0; set sought {}; set uniq 0
+
+            while true {
+                lassign [videoSettings $p $path] \
+                    rate reverse from to crop seek paused volume muted
+                set rate [expr {$rate < 0.1 ? 0.1 : $rate > 16 ? 16.0 : $rate}]
+                set end [expr {$to ne {} ? $to : $duration}]
+                set start [expr {$reverse ? $end : $from}]
+                if {$stream ne {}} {
+                    $audioLib audioStreamSetVolume $stream [expr {$muted ? 0.0 : $volume}]
+                }
+
+                set wanted [list $rate $reverse $from $to $crop]
+                if {$playing eq {}} { set pos $start }
+                if {$seek ne $sought} {
+                    set sought $seek
+                    if {$seek ne {}} { set pos $seek; set playing {} }
+                }
+                if {$wanted ne $playing} {
+                    if {$video ne {}} { $videoLib videoClose $video; set video {} }
+                    if {$pos > $end} { set pos $end }
+                    if {$pos < $from} { set pos $from }
+                    set video [$videoLib videoOpen \
+                                   [videoArgs $file $pos $from $to $rate $reverse $crop \
+                                        [expr {$stream ne {}}]] \
+                                   [expr {$stream ne {}}]]
+                    set playing $wanted; set frames 0
+                }
+
+                # Paused: hold the frame on screen. (ffmpeg waits too:
+                # it blocks once its pipe is full.)
+                if {$paused && $frames > 0} { sleep 0.04; continue }
+
+                set im [$videoLib videoNextFrame $video [incr uniq]]
+                if {[$videoLib videoEnded $video]} {
+                    if {$frames == 0} { error "video: ffmpeg could not play $file" }
+                    # The end of the range (or of a seek): go around.
+                    set playing {}
+                    continue
+                }
+                if {[dict get $im width] == 0} { continue }
+
+                Hold! -key $frameKey Claim $p has video $path frame $im \
+                    -destructor [list $imageLib imageFree $im]
+                if {$stream ne {}} {
+                    $audioLib audioStreamWrite $stream [$videoLib videoTakeSound $video]
+                }
+                incr frames
+                set pos [expr {$pos + ($reverse ? -1 : 1) * $rate / 25.0}]
+                if {$end > $from && $pos >= $end} { set pos [expr {$pos - ($end - $from)}] }
+            }
+        } on error {e opts} {
+            Claim $p has error $e with info $opts
+        } on signal sig {
+            # The wish is gone.
+        } finally {
+            if {$video ne {}} { $videoLib videoClose $video }
+            if {$stream ne {}} { $audioLib audioStreamClose $stream }
+            Hold! -key $frameKey {}
+        }
+    }
+}

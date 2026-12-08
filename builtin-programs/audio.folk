@@ -340,6 +340,123 @@ $cc proc playSound {char* path} ma_sound* {
     return snd;
 }
 
+# A stream of raw PCM that another program feeds a chunk at a time,
+# mixed with everything else that is playing. (video.folk uses this
+# for a video's soundtrack.) One program at a time may use a stream.
+$cc code {
+    typedef struct AudioStream {
+        ma_pcm_rb rb;
+        ma_sound  snd;
+        int       channels;
+        bool      started;
+        // The end of a write that wasn't a whole frame, kept for the
+        // start of the next write so the samples stay lined up.
+        char      partial[8];
+        int       partialLen;
+        // Set when a write gave up waiting for room. Until the device
+        // makes room again, writes are dropped at once instead of each
+        // waiting another second.
+        bool      stalled;
+    } AudioStream;
+
+    // Queues whole frames. Waits while the stream is full, so
+    // whoever is writing gets slowed down to the speed of playback.
+    static void audioStreamWriteFrames(AudioStream* s, const char* bytes,
+                                       ma_uint32 frames) {
+        int frameSize = 2 * s->channels;
+        int waitedMs = 0;
+        while (frames > 0) {
+            ma_uint32 n = frames; void* buf;
+            if (ma_pcm_rb_acquire_write(&s->rb, &n, &buf) != MA_SUCCESS) { return; }
+            if (n == 0) {
+                // Full. If nothing gets played for a whole second, the
+                // audio device is stuck: drop these samples, and drop
+                // the next ones at once until it plays again.
+                if (s->stalled || waitedMs >= 1000) {
+                    s->stalled = true;
+                    return;
+                }
+                usleep(5 * 1000); waitedMs += 5;
+                continue;
+            }
+            s->stalled = false;
+            memcpy(buf, bytes, (size_t)n * frameSize);
+            ma_pcm_rb_commit_write(&s->rb, n);
+            bytes += (size_t)n * frameSize; frames -= n;
+            waitedMs = 0;
+        }
+    }
+}
+
+# The samples are signed 16-bit, interleaved.
+$cc proc audioStreamOpen {int sampleRate int channels} AudioStream* {
+    FOLK_ENSURE(channels >= 1 && channels <= 4); // see AudioStream.partial
+    AudioStream* s = calloc(1, sizeof *s);
+    s->channels = channels;
+
+    // Room for a quarter of a second.
+    ma_result r = ma_pcm_rb_init(ma_format_s16, channels, sampleRate / 4,
+                                 NULL, NULL, &s->rb);
+    if (r != MA_SUCCESS) {
+        free(s);
+        FOLK_ERROR("miniaudio: audioStreamOpen: buffer init failed: %s (%d)\n",
+                   ma_result_description(r), (int)r);
+    }
+    ma_pcm_rb_set_sample_rate(&s->rb, sampleRate);
+
+    r = ma_sound_init_from_data_source(&g_engine, &s->rb,
+                                       MA_SOUND_FLAG_NO_SPATIALIZATION,
+                                       &g_group, &s->snd);
+    if (r != MA_SUCCESS) {
+        ma_pcm_rb_uninit(&s->rb);
+        free(s);
+        FOLK_ERROR("miniaudio: audioStreamOpen: sound init failed: %s (%d)\n",
+                   ma_result_description(r), (int)r);
+    }
+    return s;
+}
+
+$cc proc audioStreamSetVolume {AudioStream* s double volume} void {
+    ma_sound_set_volume(&s->snd, (float)volume);
+}
+
+# Queues the samples in `pcm`, which can be any number of bytes.
+# Waits while the stream is full.
+$cc proc audioStreamWrite {AudioStream* s Jim_Obj* pcm} void {
+    int len; const char* bytes = Jim_GetString(pcm, &len);
+    int frameSize = 2 * s->channels;
+
+    if (s->partialLen > 0) {
+        int need = frameSize - s->partialLen;
+        int take = len < need ? len : need;
+        memcpy(s->partial + s->partialLen, bytes, take);
+        s->partialLen += take; bytes += take; len -= take;
+        if (s->partialLen < frameSize) { return; }
+        audioStreamWriteFrames(s, s->partial, 1);
+        s->partialLen = 0;
+    }
+
+    ma_uint32 frames = len / frameSize;
+    audioStreamWriteFrames(s, bytes, frames);
+    s->partialLen = len - (int)frames * frameSize;
+    memcpy(s->partial, bytes + (size_t)frames * frameSize, s->partialLen);
+
+    // Playback starts once the stream is half full, so that a late
+    // chunk doesn't immediately run it dry.
+    if (!s->started &&
+        ma_pcm_rb_available_read(&s->rb) >= ma_pcm_rb_available_write(&s->rb)) {
+        s->started = true;
+        ma_sound_start(&s->snd);
+    }
+}
+
+$cc proc audioStreamClose {AudioStream* s} void {
+    ma_sound_stop(&s->snd);
+    ma_sound_uninit(&s->snd);
+    ma_pcm_rb_uninit(&s->rb);
+    free(s);
+}
+
 try {
     set audioLib [$cc compile]
     set success [$audioLib audioInit]
