@@ -10,6 +10,11 @@ fn configCcWithLibapriltag
 
 # From https://courses.cs.duke.edu/cps274/fall13/notes/rodrigues.pdf:
 fn rotationMatrixToRotationVector {R} {
+    package require linalg
+    namespace import ::math::linearalgebra::add ::math::linearalgebra::sub \
+        ::math::linearalgebra::scale ::math::linearalgebra::transpose \
+        ::math::linearalgebra::getelem ::math::linearalgebra::getcol \
+        ::math::linearalgebra::norm ::math::linearalgebra::mkIdentity
     set A [scale 0.5 [sub $R [transpose $R]]]
     set rho [list [getelem $A 2 1] \
                  [getelem $A 0 2] \
@@ -46,6 +51,11 @@ fn rotationMatrixToRotationVector {R} {
 }
 
 fn rotationVectorToRotationMatrix {r} {
+    package require linalg
+    namespace import ::math::linearalgebra::add ::math::linearalgebra::scale \
+        ::math::linearalgebra::matmul ::math::linearalgebra::transpose \
+        ::math::linearalgebra::getelem ::math::linearalgebra::norm \
+        ::math::linearalgebra::mkIdentity
     set theta [norm $r]
     if {abs($theta) < 0.0001} {
         return [mkIdentity 3]
@@ -708,9 +718,12 @@ fn refineCalibration {modelLib matLib setCameraToProjectorExtrinsics
     # Reconstruct camera->projector extrinsics after refinement.
     setCameraToProjectorExtrinsics $modelLib calibration $calibrationPoses
 
-    # Now we do stereo refinement of the reprojection error
-    # of the entire system, including all intrinsics and
-    # extrinsics.
+    return [refineStereoCalibration $modelLib $matLib $calibrationPoses $calibration]
+}
+
+fn refineStereoCalibration {modelLib matLib calibrationPoses calibration} {
+    # Refine pair and board extrinsics against both images, keeping
+    # camera and projector intrinsics fixed.
 
     # Set up static data for fitting.
     set poseCount 0
@@ -790,6 +803,7 @@ fn refineCalibration {modelLib matLib setCameraToProjectorExtrinsics
     return $calibration
 }
 Claim the calibration refiner is [fn refineCalibration]
+Claim the stereo calibration refiner is [fn refineStereoCalibration]
 
 # Initialize each pair with the existing solver, then optimize all observations
 # together. Intrinsics occur once per physical device in the parameter vector.
