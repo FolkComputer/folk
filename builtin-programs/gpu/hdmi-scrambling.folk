@@ -1,0 +1,134 @@
+# hdmi-scrambling.folk --
+#
+#     Keeps an HDMI 2.0 display showing a picture after it comes back
+#     from standby.
+#
+#     Modes above 340 MHz (e.g. 4K at 60 Hz) only work while the
+#     display has scrambling turned on, which the GPU driver asks for
+#     over DDC (the SCDC TMDS_Config register) when it sets the
+#     mode. Some displays forget that setting when they go to standby
+#     and wake up without pulsing hotplug, so nothing tells the driver
+#     to set the mode again: we keep presenting frames and the display
+#     says "no signal".
+#
+#     So once a second we read TMDS_Config from each display on a GPU
+#     DDC bus, remember the value the driver set, and write it back
+#     if the display has dropped it.
+#
+#     Needs read/write access to the GPU's /dev/i2c-* devices, e.g.
+#     in /etc/udev/rules.d/99-folk-ddc.rules:
+#
+#       SUBSYSTEM=="i2c-dev", ATTR{name}=="NVIDIA i2c adapter*", GROUP="video", MODE="0660"
+
+if {$::tcl_platform(os) ne "linux"} { return }
+
+set cc [C]
+$cc include <fcntl.h>
+$cc include <unistd.h>
+$cc include <string.h>
+$cc include <sys/ioctl.h>
+$cc include <linux/i2c.h>
+$cc include <linux/i2c-dev.h>
+$cc code {
+    #define DDC_EDID_ADDR 0x50
+    #define DDC_SCDC_ADDR 0x54
+    #define SCDC_UPDATE_0 0x10
+    #define SCDC_TMDS_CONFIG 0x20
+
+    static int ddcTransfer(int fd, struct i2c_msg* msgs, int nmsgs) {
+        struct i2c_rdwr_ioctl_data data = { .msgs = msgs, .nmsgs = nmsgs };
+        return ioctl(fd, I2C_RDWR, &data) == nmsgs ? 0 : -1;
+    }
+}
+$cc proc ddcOpen {char* path} int {
+    return open(path, O_RDWR | O_CLOEXEC);
+}
+$cc proc ddcClose {int fd} void { close(fd); }
+
+# True if a display answers with an EDID on this bus. We check this
+# before touching the SCDC address, so that we never write to some
+# unrelated chip on a bus that isn't a display cable.
+$cc proc ddcHasEdid {int fd} bool {
+    uint8_t offset = 0;
+    uint8_t header[8];
+    struct i2c_msg msgs[] = {
+        { .addr = DDC_EDID_ADDR, .flags = 0, .len = 1, .buf = &offset },
+        { .addr = DDC_EDID_ADDR, .flags = I2C_M_RD, .len = sizeof(header), .buf = header },
+    };
+    if (ddcTransfer(fd, msgs, 2) != 0) { return false; }
+
+    static const uint8_t edidHeader[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    return memcmp(header, edidHeader, sizeof(header)) == 0;
+}
+
+# Returns the display's TMDS_Config (bit 0 is scrambling enable, bit 1
+# is the 1/40 clock ratio), or -1 if no display answers.
+$cc proc scdcReadTmdsConfig {int fd} int {
+    // This is an SCDC 'update read': a read with no register offset,
+    // which HDMI 2.0 defines to start at Update_0 (0x10). We read
+    // through to TMDS_Config from there instead of asking for
+    // register 0x20, because an offset write followed by a read came
+    // back as an update read anyway on the NVIDIA adapter + MStar
+    // projector we tried, which makes every register look like
+    // Update_0.
+    uint8_t regs[SCDC_TMDS_CONFIG - SCDC_UPDATE_0 + 1];
+    struct i2c_msg msg = {
+        .addr = DDC_SCDC_ADDR, .flags = I2C_M_RD, .len = sizeof(regs), .buf = regs
+    };
+    if (ddcTransfer(fd, &msg, 1) != 0) { return -1; }
+    return regs[SCDC_TMDS_CONFIG - SCDC_UPDATE_0] & 0x03;
+}
+$cc proc scdcWriteTmdsConfig {int fd int config} bool {
+    uint8_t buf[] = { SCDC_TMDS_CONFIG, (uint8_t) config };
+    struct i2c_msg msg = {
+        .addr = DDC_SCDC_ADDR, .flags = 0, .len = sizeof(buf), .buf = buf
+    };
+    return ddcTransfer(fd, &msg, 1) == 0;
+}
+set ddcLib [$cc compile]
+
+# Only consider I2C adapters that belong to a display controller (PCI
+# class 0x03).
+set buses [list]
+foreach dev [lsort [glob -nocomplain /sys/bus/i2c/devices/i2c-*]] {
+    try {
+        set fp [open $dev/../class r]; set class [string trim [read $fp]]; close $fp
+    } on error e { continue }
+    if {![string match 0x03* $class]} { continue }
+
+    set path /dev/[file tail $dev]
+    set fd [$ddcLib ddcOpen $path]
+    if {$fd < 0} {
+        puts stderr "hdmi-scrambling: Can't open $path, so can't watch that display output (see the udev rule at the top of this file)."
+        continue
+    }
+    lappend buses [dict create path $path fd $fd wanted 0 restoring false]
+}
+if {[llength $buses] == 0} { return }
+
+while true {
+    set i -1
+    foreach bus $buses {
+        incr i
+        dict with bus {}
+        if {![$ddcLib ddcHasEdid $fd]} { continue }
+        set config [$ddcLib scdcReadTmdsConfig $fd]
+        if {$config < 0} { continue }
+
+        if {$config != 0} {
+            # Whatever the driver set for the current mode is what we
+            # want to keep.
+            if {$restoring} {
+                puts stderr "hdmi-scrambling: $path: Display has TMDS_Config $config again."
+            }
+            lset buses $i [dict merge $bus [dict create wanted $config restoring false]]
+        } elseif {$wanted != 0} {
+            if {!$restoring} {
+                puts stderr "hdmi-scrambling: $path: Display dropped TMDS_Config (was $wanted); writing it back."
+            }
+            $ddcLib scdcWriteTmdsConfig $fd $wanted
+            lset buses $i [dict merge $bus [dict create restoring true]]
+        }
+    }
+    sleep 1
+}

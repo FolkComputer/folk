@@ -339,6 +339,36 @@ https://askubuntu.com/questions/1349221/which-packages-should-be-installed-to-ha
 Edit /boot/cmdline.txt https://github.com/raspberrypi/firmware/issues/1647#issuecomment-971500256
 (HDMI-A-1 or HDMI-A-2 depending on which port)
 
+### "No signal" after the projector wakes from standby
+
+If the projector shows "no signal" after coming back from standby
+(and restarting Folk fixes it), it has probably forgotten its HDMI 2.0
+scrambling setting. Modes above 340 MHz, like 4K at 60 Hz, need the
+display to have scrambling turned on. The GPU driver turns it on over
+the HDMI cable's DDC channel when it sets the mode, but some displays
+drop it in standby and wake up without signalling a hotplug, so
+neither the driver nor Folk finds out.
+
+`builtin-programs/gpu/hdmi-scrambling.folk` watches for this and
+writes the setting back, but Folk needs access to the GPU's I2C
+devices to do it. For an NVIDIA GPU:
+
+    sudo sh -c 'echo SUBSYSTEM==\"i2c-dev\", ATTR{name}==\"NVIDIA i2c adapter*\", GROUP=\"video\", MODE=\"0660\" > /etc/udev/rules.d/99-folk-ddc.rules && udevadm control --reload-rules && udevadm trigger --subsystem-match=i2c-dev'
+
+(For another GPU, find the adapter names with `cat
+/sys/class/i2c-dev/i2c-*/name`, and make sure the `folk` user is in
+the `video` group.) Then restart Folk. When it repairs the link, it
+logs `hdmi-scrambling: ... writing it back` to
+`/var/tmp/folk-<pid>/builtin-programs__gpu__hdmi-scrambling.folk.stderr`.
+
+Known gap: the program learns the right setting by seeing it while the
+picture works, so if Folk starts while the projector is in standby, it
+may not be able to repair the link until Folk is restarted with the
+projector on.
+
+Alternatively, pick a mode that doesn't need scrambling (4K at 30 Hz,
+or 1080p) on the setup page.
+
 ### Ubuntu Server boots slowly
 
 https://askubuntu.com/questions/1321443/very-long-startup-time-on-ubuntu-server-network-configuration
