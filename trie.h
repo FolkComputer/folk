@@ -26,6 +26,7 @@ const Trie* trieNew();
 typedef struct TrieAllocator {
     void *(*alloc)(size_t);
     void  (*retire)(void*);
+    Zicl_Val (*refValue)(Zicl_Val);
     void  (*retireValue)(Zicl_Val);
 } TrieAllocator;
 
@@ -41,9 +42,18 @@ typedef struct TrieAllocator {
 // have your `retire` implementation defer reclamation until it's
 // guaranteed that no one else is accessing the old trie.
 
-// Returns a new Trie that is like `trie` with `clause` added. Copies
-// all the terms in `clause` into trie-owned structures, so the caller
-// doesn't need to worry about ownership.
+// `refValue` takes a reference to a term that will be stored as a branch's
+// key, and returns the value the trie should keep. If the allocator supports
+// retries, it must make this reversible so a failed CAS can undo it
+// (epochRefValue does that).
+//
+// `retireValue` releases a key reference when a branch is discarded or
+// removed. Like `retire`, it may defer the actual Zicl_DropRef until it is
+// safe for concurrent readers (epochFreeValue does that).
+
+// Returns a new Trie that is like `trie` with `clause` added. Retains a
+// reference to each term in `clause`, so the caller doesn't need to keep
+// the values alive after this call.
 const Trie* trieAdd(const Trie* trie,
                     const TrieAllocator* alloc,
                     const Zicl_List* clause, uint64_t value);

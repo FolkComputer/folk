@@ -57,7 +57,7 @@ static const Trie* trieAddImpl(const Trie* trie,
         // Need to add a new branch.
         newBranch = alloc->alloc(SIZEOF_TRIE(0));
         Zicl_MakeCrossthread(term);
-        newBranch->key = Zicl_Ref(term);
+        newBranch->key = alloc->refValue(term);
         newBranch->value = 0;
         newBranch->hasValue = false;
         newBranch->branchesCount = 0;
@@ -221,6 +221,15 @@ static void trieLookupImpl(bool isLiteral,
     }
 }
 
+// Recursively retire children.
+static void trieRetireSubtree(const TrieAllocator* alloc, const Trie* trie) {
+    for (int j = 0; j < trie->branchesCount; j++) {
+        trieRetireSubtree(alloc, trie->branches[j]);
+    }
+    alloc->retireValue(trie->key);
+    alloc->retire((Trie *)trie); /* Const cast */
+}
+
 static const Trie* trieRemoveImpl(bool isLiteral,
                                   const Trie* trie, const TrieAllocator* alloc,
                                   const Zicl_Val* pattern, int patternLen, int patternIdx,
@@ -280,7 +289,7 @@ static const Trie* trieRemoveImpl(bool isLiteral,
             trieLookupAll(trie->branches[j],
                           results, maxResults,
                           resultsIdx);
-            // FIXME: this leaks
+            trieRetireSubtree(alloc, trie->branches[j]);
             newBranch = NULL;
 
         } else {
@@ -291,9 +300,8 @@ static const Trie* trieRemoveImpl(bool isLiteral,
                 if (keyVarName[0] == '.' && keyVarName[1] == '.' && keyVarName[2] == '.') {
                     trieLookupAll(trie->branches[j],
                                   results, maxResults, resultsIdx);
-                    // FIXME: this leaks
+                    trieRetireSubtree(alloc, trie->branches[j]);
                     newBranch = NULL;
-
                 } else { // Or is the trie node a normal variable?
                     newBranch = trieRemoveImpl(isLiteral,
                                                trie->branches[j],

@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 
+#include "libzicl.h"
+
 // Call this at startup from each thread that will use epoch-based
 // reclamation.
 void epochThreadInit();
@@ -19,9 +21,14 @@ void epochGlobalCollect();
 // Reversible operations:
 // Allocate from the heap.
 void *epochAlloc(size_t sz);
+// Reference a value.
+Zicl_Val epochRefValue(Zicl_Val val);
 // 'Pseudo-free' a pointer (mark it for potential retirement at the
 // end of the epoch).
 void epochFree(void *ptr);
+// 'Pseudo-deref' a value (mark it for potential derefing at the
+// end of the epoch).
+void epochFreeValue(Zicl_Val val);
 
 // Undo all allocations and frees on this thread since it called
 // epochBegin. You're still in the epoch when this returns.

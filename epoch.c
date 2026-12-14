@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <stdint.h>
+#include <assert.h>
 
 #if __has_include ("tracy/TracyC.h")
 #include "tracy/TracyC.h"
@@ -44,6 +46,30 @@ inline void tfree(void *ptr) {
 // See: https://aturon.github.io/blog/2015/08/27/epoch/#epoch-based-reclamation
 
 #define EPOCH_GARBAGE_MAX 1048576
+
+// We tag pointers to distinguish malloc/free pointers from Zicl object
+// pointers. This is said tag.
+#define EPOCH_TAG_VALUE ((uintptr_t)1)
+
+static void *tagObject(Zicl_Obj *obj) {
+    assert(((uintptr_t)obj & EPOCH_TAG_VALUE) == 0);
+    return (void *)((uintptr_t)obj | EPOCH_TAG_VALUE);
+}
+
+// Dispatches dropping depending on whether it's an object
+// pointer, or a normal pointer.
+static void dropPointer(void *ptr) {
+    if (((uintptr_t)ptr & EPOCH_TAG_VALUE) != 0) {
+        // It's a Zicl object.
+        Zicl_Obj *obj = (Zicl_Obj *)((uintptr_t)ptr & ~EPOCH_TAG_VALUE);
+        Zicl_DropRef(Zicl_BoxObject(obj));
+    } else {
+#ifdef TRACY_ENABLE
+        /* TracyCFree(ptr); */
+#endif
+        free(ptr);
+    }
+}
 
 static _Atomic int epochGlobalCounter;
 typedef struct EpochGlobalGarbage {
@@ -125,6 +151,33 @@ void *epochAlloc(size_t sz) {
     // TracyCAlloc(allocs[idx], sz);
     return allocs[idx];
 }
+
+Zicl_Val epochRefValue(Zicl_Val val) {
+    Zicl_Val ref = Zicl_Ref(val);
+    Zicl_Obj *obj = Zicl_AsObj(ref);
+    // Will be NULL if `val` is a primitive.
+    if (obj == NULL) return ref;
+
+    int idx = allocsNextIdx++;
+    if (idx >= ALLOCS_MAX) {
+        fprintf(stderr, "epochRefValue: ran out of alloc slots\n");
+        exit(1);
+    }
+    allocs[idx] = tagObject(obj);
+    return ref;
+}
+
+void epochFreeValue(Zicl_Val val) {
+    Zicl_Obj *obj = Zicl_AsObj(val);
+    if (obj == NULL) return;
+
+    int idx = freesNextIdx++;
+    if (idx >= FREES_MAX) {
+        fprintf(stderr, "epochFreeValue: ran out of free slots\n");
+        exit(1);
+    }
+    frees[idx] = tagObject(obj);
+}
 void epochFree(void *ptr) {
     int idx = freesNextIdx++;
     if (idx >= FREES_MAX) {
@@ -134,10 +187,9 @@ void epochFree(void *ptr) {
     frees[idx] = ptr;
 }
 void epochReset() {
-    // Free every allocation we've done this epoch.
+    // Roll back every allocation/reference we've done this epoch.
     for (int i = 0; i < allocsNextIdx; i++) {
-        /* TracyCFree(allocs[i]); */
-        free(allocs[i]);
+        dropPointer(allocs[i]);
     }
     allocsNextIdx = 0;
 
@@ -194,10 +246,8 @@ void epochGlobalCollect() {
     EpochGlobalGarbage *g = &epochGlobalGarbage[((freeableEpoch % 3) + 3) % 3];
     int garbageCount = g->garbageNextIdx;
     for (int i = 0; i < garbageCount; i++) {
-#ifdef TRACY_ENABLE
-        // TracyCFree(g->garbage[i]);
-#endif
-        free(g->garbage[i]);
+        void *ptr = g->garbage[i];
+        dropPointer(ptr);
     }
     g->garbageNextIdx = 0;
 }
