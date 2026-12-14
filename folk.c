@@ -1200,7 +1200,10 @@ static void reactToNewStatement(StatementRef ref) {
         return;
     }
 
-    if (termEqString(clause->terms[0], "when")) {
+    if (clause->nTerms >= 5 &&
+        termEqString(clause->terms[0], "when") &&
+        termEqString(clause->terms[clause->nTerms - 3], "with") &&
+        termEqString(clause->terms[clause->nTerms - 2], "environment")) {
         // Find the query pattern of the when:
         Clause* pattern = unwhenizeClause(clause);
         if (pattern->nTerms == 0) {
