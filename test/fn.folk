@@ -14,8 +14,8 @@ When we are \
             hello
         } on error e {
             set st [info stacktrace]
-            assert {[lindex $st 2] == 3}
-            assert {[lindex $st 6] == 7}
+            assert {[lindex $st 2] eq "3:4"}
+            assert {[lindex $st 6] eq "7:4"}
             Exit! 0
         }
     }

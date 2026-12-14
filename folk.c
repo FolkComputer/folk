@@ -74,7 +74,7 @@ Clause* jimObjToClause(Jim_Interp* interp, Jim_Obj* obj) {
 static Jim_Obj* termToJimObj(Jim_Interp* interp, const Term* term) {
     return Jim_NewStringObj(interp, termPtr(term), termLen(term));
 }
-static Jim_Obj* termsToJimObj(Jim_Interp* interp, int nTerms, Term* terms[]) {
+static Jim_Obj* termsToJimObj(Jim_Interp* interp, int nTerms, Term* const terms[]) {
     Jim_Obj* termObjs[nTerms];
     for (int i = 0; i < nTerms; i++) {
         termObjs[i] = termToJimObj(interp, terms[i]);
@@ -400,6 +400,10 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
 
 static int DestructorFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     ENSURE(argc == 2);
+    if (self == NULL || self->currentMatch == NULL) {
+        Jim_SetResultString(interp, "Cannot create destructor outside a match", -1);
+        return JIM_ERR;
+    }
     if (self->inSubscription) {
         Jim_SetResultString(interp, "Cannot create destructor in a subscribe block", -1);
         return JIM_ERR;
