@@ -491,9 +491,21 @@ const Trie* trieRemove(const Trie* trie,
                        uint64_t* results, size_t maxResults,
                        int* resultCount) {
     if (resultCount != NULL) { *resultCount = 0; }
-    return trieRemoveImpl(true, trie,
-                          alloc, retire,
-                          pattern, 0,
-                          results, maxResults,
-                          resultCount);
+    const Trie* newTrie = trieRemoveImpl(true, trie,
+                                         alloc, retire,
+                                         pattern, 0,
+                                         results, maxResults,
+                                         resultCount);
+    if (newTrie == NULL) {
+        // An empty root still exists, so we'll return a empty trie.
+        Trie* empty = alloc(SIZEOF_TRIE(0));
+        *empty = (Trie) {
+            .key = NULL,
+            .hasValue = false,
+            .value = 0,
+            .branchesCount = 0
+        };
+        return empty;
+    }
+    return newTrie;
 }

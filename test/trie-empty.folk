@@ -1,0 +1,12 @@
+# Removing the last clause must leave an empty trie that can still be
+# inserted into, rather than NULL.
+
+Assert! trie empty probe
+sleep 0.5
+Retract! trie empty probe
+sleep 0.5
+Assert! trie after empty
+sleep 0.5
+assert {[llength [Query! trie after empty]] == 1}
+
+Exit! 0
