@@ -1,3 +1,4 @@
+#include "zicl-helpers.h"
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -207,7 +208,7 @@ typedef struct Statement {
 
     // Owned by the DB. clause cannot be mutated or invalidated while
     // rc > 0.
-    Clause* _Atomic clause;
+    Zicl_List* clause;
 
     // If the statement loses its last parent, we wait keepMs
     // milliseconds before removing its child matches. Immutable after
@@ -224,9 +225,10 @@ typedef struct Statement {
     DestructorSet destructorSet;
     pthread_mutex_t destructorSetMutex;
 
-    // Used for debugging (and stack traces for When bodies).
-    char sourceFileName[100];
-    int sourceLineNumber;
+    // Extended properties of this statement. This currently includes
+    // - sourceFileName
+    // - sourceLineNumber
+    Zicl_Dict* properties;
 
     // Mutable statement properties:
     // -----
@@ -540,11 +542,10 @@ StatementRef statementRef(Db* db, Statement* stmt) {
 // from the outside (they need to insert into the DB as a complete
 // operation). Note: clause ownership transfers to the DB, which then
 // becomes responsible for freeing it. 
-static StatementRef statementNew(Db* db, Clause* clause,
-                                 long keepMs, AtomicallyVersion* const* atomicallyVersions,
-                                 int atomicallyVersionsCount,
-                                 const char* sourceFileName,
-                                 int sourceLineNumber) {
+static StatementRef statementNew(Db* db,
+                                 StatementConstructor constructor,
+                                 AtomicallyVersion* const* atomicallyVersions,
+                                 int atomicallyVersionsCount) {
     StatementRef ret;
     Statement* stmt = NULL;
 
@@ -569,8 +570,8 @@ static StatementRef statementNew(Db* db, Clause* clause,
     // We should now have exclusive access to stmt, as its rc
     // is 0 and we were the ones who made it alive.
 
-    atomic_store(&stmt->clause, clause);
-    stmt->keepMs = keepMs;
+    stmt->clause = constructor.clause;
+    stmt->keepMs = constructor.keepMs;
 
     // inflightCount must start incremented so that no inherited
     // version reports convergence (inflightCount = 0)
@@ -599,9 +600,7 @@ static StatementRef statementNew(Db* db, Clause* clause,
     pthread_mutex_init(&stmt->childMatchesMutex, &mta);
     pthread_mutexattr_destroy(&mta);
 
-    snprintf(stmt->sourceFileName, sizeof(stmt->sourceFileName),
-             "%s", sourceFileName);
-    stmt->sourceLineNumber = sourceLineNumber;
+    stmt->properties = constructor.properties;
 
     return ret;
 }
@@ -618,16 +617,11 @@ static void statementDestroy(Statement* stmt) {
     pthread_mutex_destroy(&stmt->lifecycleMutex);
     free(stmt->atomicallyVersions);
 
-    Clause* stmtClause = statementClause(stmt);
-    // Marks this statement slot as being fully free and ready for
-    // reuse.
+    Zicl_DropRefDict(stmt->properties);
+    stmt->properties = NULL;
+    Zicl_DropRefList(stmt->clause);
     stmt->clause = NULL;
-
-    /* TracyCFreeS(stmt, 4); */
-    clauseFree(stmtClause);
 }
-
-Clause* statementClause(Statement* stmt) { return stmt->clause; }
 
 AtomicallyVersion* const* statementAtomicallyVersions(Statement* stmt, int* count) {
     *count = stmt->atomicallyVersionsCount;
@@ -643,11 +637,8 @@ int statementParentCount(Statement* stmt) {
     return stmt->parentCount;
 }
 
-char* statementSourceFileName(Statement* stmt) {
-    return stmt->sourceFileName;
-}
-int statementSourceLineNumber(Statement* stmt) {
-    return stmt->sourceLineNumber;
+const Zicl_Dict* statementProperties(Statement* stmt) {
+    return stmt->properties;
 }
 
 int statementIncompleteChildMatchesCount(Db* db, Statement* stmt) {
@@ -775,6 +766,13 @@ void statementKeepExpired(Db* db, Statement* stmt, uint64_t keepGeneration) {
     }
 }
 
+TrieAllocator trieAlloc = {
+    .alloc = epochAlloc,
+    .retire = epochFree,
+    .refValue = epochRefValue,
+    .retireValue = epochFreeValue
+};
+
 // Call statementRemoveSelf when ALL of the statement's parents
 // (matches or other) are removed (parentCount has hit 0).
 void statementRemoveSelf(Db* db, Statement* stmt, bool doDeindex) {
@@ -791,7 +789,7 @@ void statementRemoveSelf(Db* db, Statement* stmt, bool doDeindex) {
             oldClauseToStatementRef = db->clauseToStatementRef;
             newClauseToStatementRef =
                 trieRemove(db->clauseToStatementRef,
-                           epochAlloc, epochFree,
+                           &trieAlloc,
                            stmt->clause,
                            (uint64_t*) results, sizeof(results)/sizeof(results[0]),
                            &resultsCount);
@@ -1072,7 +1070,7 @@ void dbUnlockClauseToStatementRef(Db* db) {
 }
 
 // Query
-ResultSet* dbQuery(Db* db, Clause* pattern) {
+ResultSet* dbQuery(Db* db, const Zicl_List* pattern) {
     ResultSet *resultSet;
     size_t maxResults = 500;
     do {
@@ -1091,7 +1089,7 @@ ResultSet* dbQuery(Db* db, Clause* pattern) {
         maxResults *= 2;
         if (maxResults > 10 * 1000) {
             fprintf(stderr, "dbQuery: Too many results for query (%s)\n",
-                    clauseToString(pattern));
+                    ziclString(Zicl_BoxList((Zicl_List *)pattern))); /* Const cast */
             exit(1);
         }
         free(resultSet);
@@ -1333,11 +1331,11 @@ static bool tryReuseStatement(Db* db, Statement* stmt, Match* parentMatch) {
 //
 // Takes ownership of `clause` (i.e., you can't touch clause at the
 // caller after calling this!).
-Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
-                                    long keepMs, AtomicallyVersion* const* atomicallyVersions,
+Statement* dbInsertOrReuseStatement(Db* db,
+                                    StatementConstructor constructor,
+                                    MatchRef parentMatchRef,
+                                    AtomicallyVersion* const* atomicallyVersions,
                                     int atomicallyVersionsCount,
-                                    const char* sourceFileName, int sourceLineNumber,
-                                    MatchRef parentMatchRef, Destructor* destructor, Match* inheritDestructorsFromMatch,
                                     StatementRef* outReusedStatementRef) {
 #define setReusedStatementRef(_ref) \
     if (outReusedStatementRef != NULL) { \
@@ -1352,7 +1350,7 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
             setReusedStatementRef(STATEMENT_REF_NULL);
 
             /* fprintf(stderr, "parentMatch == NULL; aborted Say (%s)\n", clauseToString(clause)); */
-            clauseFree(clause);
+            Zicl_DropRefList(constructor.clause);
             return NULL; // Abort!
         }
 
@@ -1367,7 +1365,7 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
             /* fprintf(stderr, "parentMatch->childStatements == NULL (%p); aborted Say (%s)\n", */
             /*         parentMatch, */
             /*         clauseToString(clause)); */
-            clauseFree(clause);
+            Zicl_DropRefList(constructor.clause);
             return NULL; // Abort!
         }
 
@@ -1380,9 +1378,7 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
     // We'll provisionally create a new statement to add.
     // 
     // Also transfers ownership of `clause` to the DB.
-    StatementRef ref = statementNew(db, clause,
-                                    keepMs, atomicallyVersions, atomicallyVersionsCount,
-                                    sourceFileName, sourceLineNumber);
+    StatementRef ref = statementNew(db, constructor, atomicallyVersions, atomicallyVersionsCount);
 
     // Inherit destructors BEFORE publishing the statement in the
     // trie. If you inherit the destructors too late, there's a
@@ -1392,8 +1388,8 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
     // statement) unsafely without destructor refcounting/protection,
     // leading to use-after-free risk.
     Statement* provisional = statementAcquire(db, ref);
-    if (destructor != NULL) {
-        statementAddDestructor(provisional, destructor);
+    if (constructor.destructor != NULL) {
+        statementAddDestructor(provisional, constructor.destructor);
     }
     if (parentMatch != NULL) {
         pthread_mutex_lock(&parentMatch->destructorSetMutex);
@@ -1401,17 +1397,18 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
                              &parentMatch->destructorSet);
         pthread_mutex_unlock(&parentMatch->destructorSetMutex);
     }
-    if (inheritDestructorsFromMatch != NULL && inheritDestructorsFromMatch != parentMatch) {
+    if (constructor.inheritDestructorsFromMatch != NULL &&
+        constructor.inheritDestructorsFromMatch != parentMatch) {
         // Holds outlive their producing match, so the producing match
         // isn't a proper `parentMatch` and gets this separate
         // `inheritDestructorsFromMatch` parameter, because captured
         // pointers must retain the same resource ownership as
         // ordinary child statements, so we still want destructor
         // inheritance here.
-        pthread_mutex_lock(&inheritDestructorsFromMatch->destructorSetMutex);
+        pthread_mutex_lock(&constructor.inheritDestructorsFromMatch->destructorSetMutex);
         destructorSetInherit(&provisional->destructorSet,
-                             &inheritDestructorsFromMatch->destructorSet);
-        pthread_mutex_unlock(&inheritDestructorsFromMatch->destructorSetMutex);
+                             &constructor.inheritDestructorsFromMatch->destructorSet);
+        pthread_mutex_unlock(&constructor.inheritDestructorsFromMatch->destructorSetMutex);
     }
     statementRelease(db, provisional);
 
@@ -1424,8 +1421,8 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
         epochReset();
         oldClauseToStatementRef = db->clauseToStatementRef;
         newClauseToStatementRef = trieAdd(oldClauseToStatementRef,
-                                          epochAlloc, epochFree,
-                                          clause, ref.val);
+                                          &trieAlloc,
+                                          constructor.clause, ref.val);
 
         if (newClauseToStatementRef == oldClauseToStatementRef) {
             // The statement is possibly already present in the db --
@@ -1433,7 +1430,7 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
             // should try to reuse the existing statement.
             StatementRef existingRefs[10];
             int existingRefsCount = 
-                trieLookupLiteral(oldClauseToStatementRef, clause,
+                trieLookupLiteral(oldClauseToStatementRef, constructor.clause,
                                   (uint64_t*)existingRefs,
                                   sizeof(existingRefs)/sizeof(existingRefs[0]));
             Statement* stmt;
@@ -1626,7 +1623,7 @@ done:
     }
 }
 
-void dbRetractStatements(Db* db, Clause* pattern) {
+void dbRetractStatements(Db* db, const Zicl_List* pattern) {
     StatementRef results[500];
     size_t maxResults = sizeof(results)/sizeof(results[0]);
 
@@ -1652,10 +1649,8 @@ void dbRetractStatements(Db* db, Clause* pattern) {
 
 // Takes ownership of `clause`.
 Statement* dbHoldStatement(Db* db,
+                           StatementConstructor constructor,
                            const char* key, double version,
-                           Clause* clause, long keepMs,
-                           const char* sourceFileName, int sourceLineNumber,
-                           Destructor* destructor, Match* inheritDestructorsFromMatch,
                            StatementRef* outOldStatement) {
     if (outOldStatement) { *outOldStatement = STATEMENT_REF_NULL; }
 
@@ -1676,24 +1671,22 @@ Statement* dbHoldStatement(Db* db,
         // TODO: Should we accept a StatementRef and enforce that
         // is what gets removed?
         Statement* oldStmtPtr = statementAcquire(db, oldStmt);
-        if (oldStmtPtr && clauseIsEqual(clause, statementClause(oldStmtPtr))) {
+        if (oldStmtPtr && ziclEquals(Zicl_BoxList(constructor.clause), Zicl_BoxList(oldStmtPtr->clause))) {
             // A newer snapshot confirming the same value still supersedes
             // older snapshots that may be waiting to publish a different value.
             hold->version = version;
             statementRelease(db, oldStmtPtr);
             mutexUnlock(&db->holdsMutex);
-            clauseFree(clause);
+            Zicl_DropRefList(constructor.clause);
             return NULL;
         }
 
         Statement* newStmt = NULL;
-        if (clause->nTerms > 0) {
+        if (Zicl_ListLength(constructor.clause) > 0) {
             hold->version = version;
 
             StatementRef reusedStatementRef;
-            newStmt = dbInsertOrReuseStatement(db, clause, keepMs, NULL, 0,
-                                               sourceFileName, sourceLineNumber,
-                                               MATCH_REF_NULL, destructor, inheritDestructorsFromMatch,
+            newStmt = dbInsertOrReuseStatement(db, constructor, MATCH_REF_NULL, NULL, 0,
                                                &reusedStatementRef);
             if (newStmt != NULL) {
                 hold->statement = statementRef(db, newStmt);
@@ -1704,7 +1697,7 @@ Statement* dbHoldStatement(Db* db,
                 exit(1);
             }
         } else {
-            clauseFree(clause);
+            Zicl_DropRefList(constructor.clause);
             shdel(db->holds, key);
             hold = NULL;
         }
@@ -1726,8 +1719,8 @@ Statement* dbHoldStatement(Db* db,
                 oldClauseToStatementRef = db->clauseToStatementRef;
                 newClauseToStatementRef =
                     trieRemove(db->clauseToStatementRef,
-                               epochAlloc, epochFree,
-                               statementClause(oldStmtPtr),
+                               &trieAlloc,
+                               oldStmtPtr->clause,
                                (uint64_t*) results, sizeof(results)/sizeof(results[0]),
                                &resultsCount);
                 if (newClauseToStatementRef == oldClauseToStatementRef) {
@@ -1756,7 +1749,7 @@ Statement* dbHoldStatement(Db* db,
         // hold, so we just shouldn't do anything / we shouldn't
         // install the new statement.
         mutexUnlock(&db->holdsMutex);
-        clauseFree(clause);
+        Zicl_DropRefList(constructor.clause);
         return NULL;
     }
 }

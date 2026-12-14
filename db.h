@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 
+#include "libzicl.h"
 #include "trie.h"
 
 typedef struct Statement Statement;
@@ -69,7 +70,7 @@ bool statementIsAlive(Db* db, StatementRef ref);
 StatementRef statementRef(Db* db, Statement* stmt);
 
 // Getters:
-Clause* statementClause(Statement* stmt);
+const Zicl_List* statementClause(Statement* stmt);
 // Borrowed immutable arrays, valid while the statement/match is acquired.
 AtomicallyVersion* const* statementAtomicallyVersions(Statement* stmt, int* count);
 bool statementAtomicallyHasConverged(Statement* stmt);
@@ -124,7 +125,7 @@ typedef struct ResultSet {
 // invalid by the time dbQuery returns.
 //
 // Caller must free the returned ResultSet*.
-ResultSet* dbQuery(Db* db, Clause* pattern);
+ResultSet* dbQuery(Db* db, const Zicl_List* pattern);
 
 // Resolve the key before taking parent locks. Copies key if needed; the
 // returned arena is owned by the DB and is never freed.
@@ -139,6 +140,14 @@ void dbInflightIncr(Statement* stmt);
 void dbInflightDecr(Db* db, Statement* stmt);
 void dbAtomicallyVersionInflightIncr(AtomicallyVersion* atomicallyVersion);
 void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* atomicallyVersion);
+
+typedef struct StatementConstructor {
+    Zicl_List* clause;
+    long keepMs;
+    Zicl_Dict* properties;
+    Destructor* destructor;
+    Match* inheritDestructorsFromMatch;
+} StatementConstructor;
 
 // Note: once you call this, ownership of `clause` transfers to the
 // DB, which then becomes responsible for freeing it later.
@@ -158,11 +167,11 @@ void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* atomicallyVersio
 // inheritDestructorsFromMatch is an acquired match whose resources
 // should be retained without making the new statement its child (used
 // for independent Holds).
-Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
-                                    long keepMs, AtomicallyVersion* const* atomicallyVersions,
+Statement* dbInsertOrReuseStatement(Db* db,
+                                    StatementConstructor constructor,
+                                    MatchRef parentMatchRef,
+                                    AtomicallyVersion* const* atomicallyVersions,
                                     int atomicallyVersionsCount,
-                                    const char* sourceFileName, int sourceLineNumber,
-                                    MatchRef parent, Destructor* destructor, Match* inheritDestructorsFromMatch,
                                     StatementRef* outReusedStatementRef);
 
 // Call when you're about to begin a match (i.e., evaluating the body
@@ -182,7 +191,7 @@ Match* dbInsertMatch(Db* db, int nParents, StatementRef parents[],
                      Atomically* freshAtomically,
                      int workerThreadIndex);
 
-void dbRetractStatements(Db* db, Clause* pattern);
+void dbRetractStatements(Db* db, const Zicl_List* pattern);
 
 // Remove this match's ownership of ref. Returns whether any edges were removed.
 bool matchRetractStatement(Db* db, Match* match, StatementRef ref);
@@ -198,10 +207,8 @@ bool matchRetractStatement(Db* db, Match* match, StatementRef ref);
 // before publication; either may be NULL. Returns NULL if no new statement
 // was created.
 Statement* dbHoldStatement(Db* db,
+                           StatementConstructor constructor,
                            const char* key, double version,
-                           Clause* clause, long keepMs,
-                           const char* sourceFileName, int sourceLineNumber,
-                           Destructor* destructor, Match* inheritDestructorsFromMatch,
                            StatementRef* outOldStatement);
 
 #endif
