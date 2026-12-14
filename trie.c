@@ -43,10 +43,8 @@ static const Trie* trieAddImpl(const Trie* trie,
     // term?
     int j;
     for (j = 0; j < trie->branchesCount; j++) {
-        const Trie* branch = trie->branches[j];
-        if (branch == NULL) { break; }
-
-        if (ziclEquals(branch->key, term)) {
+        assert(trie->branches[j] != NULL);
+        if (ziclEquals(trie->branches[j]->key, term)) {
             break;
         }
     }
@@ -269,7 +267,7 @@ static const Trie* trieRemoveImpl(bool isLiteral,
         } else { termType = TERM_TYPE_VARIABLE; }
     } else { termType = TERM_TYPE_LITERAL; }
 
-    const Trie* newBranches[trie->branchesCount];
+    const Trie* newBranches[trie->branchesCount > 0 ? trie->branchesCount : 1];
     int newBranchesCount = 0;
 
     for (int j = 0; j < trie->branchesCount; j++) {
@@ -353,7 +351,7 @@ static const Trie* trieRemoveImpl(bool isLiteral,
     return newTrie;
 }
 
-int trieLookup(const Trie* trie, Zicl_List* pattern,
+int trieLookup(const Trie* trie, const Zicl_List* pattern,
                uint64_t* results, size_t maxResults) {
     const Zicl_Val* patternItems = Zicl_ListItems(pattern);
     int patternLen = Zicl_ListLength(pattern);
@@ -366,7 +364,7 @@ int trieLookup(const Trie* trie, Zicl_List* pattern,
     return resultCount;
 }
 
-int trieLookupLiteral(const Trie* trie, Zicl_List* pattern,
+int trieLookupLiteral(const Trie* trie, const Zicl_List* pattern,
                       uint64_t* results, size_t maxResults) {
     const Zicl_Val* patternItems = Zicl_ListItems(pattern);
     int patternLen = Zicl_ListLength(pattern);
@@ -381,16 +379,29 @@ int trieLookupLiteral(const Trie* trie, Zicl_List* pattern,
 // Note: does _literal_ matching only, for now.
 const Trie* trieRemove(const Trie* trie,
                        const TrieAllocator* alloc,
-                       Zicl_List* pattern,
+                       const Zicl_List* pattern,
                        uint64_t* results, size_t maxResults,
                        int* resultCount) {
     if (resultCount) *resultCount = 0;
     const Zicl_Val* patternItems = Zicl_ListItems(pattern);
     int patternLen = Zicl_ListLength(pattern);
 
-    return trieRemoveImpl(true, trie,
-                          alloc,
-                          patternItems, patternLen, 0,
-                          results, maxResults,
-                          resultCount);
+    const Trie* newTrie = trieRemoveImpl(true, trie,
+                                         alloc,
+                                         patternItems, patternLen, 0,
+                                         results, maxResults,
+                                         resultCount);
+    if (newTrie == NULL) {
+        // The caller still expects the root node to exist, even if it's
+        // empty, so we'll create an empty root to return to the caller.
+        Trie* empty = alloc->alloc(SIZEOF_TRIE(0));
+        *empty = (Trie) {
+            .key = Zicl_EmptyVal,
+            .hasValue = false,
+            .value = 0,
+            .branchesCount = 0
+        };
+        return empty;
+    }
+    return newTrie;
 }

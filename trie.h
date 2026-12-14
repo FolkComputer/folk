@@ -60,21 +60,21 @@ const Trie* trieAdd(const Trie* trie,
 
 // Returns a new Trie that is `trie` with all clauses matching
 // `pattern` removed. Fills `results` with the values of all removed
-// clauses.
+// clauses. Never returns NULL.
 const Trie* trieRemove(const Trie* trie,
                        const TrieAllocator* alloc,
-                       Zicl_List* pattern,
+                       const Zicl_List* pattern,
                        uint64_t* results, size_t maxResults,
                        int* resultCount);
 
 // Fills `results` with the values of all clauses matching `pattern`.
-int trieLookup(const Trie* trie, Zicl_List* pattern,
+int trieLookup(const Trie* trie, const Zicl_List* pattern,
                uint64_t* results, size_t maxResults);
 
 // Only looks for literal matches of `literal` in the trie (does not
 // treat /variable/ as a variable). Used to check for an
 // already-existing statement whenever a statement is inserted.
-int trieLookupLiteral(const Trie* trie, Zicl_List* literal,
+int trieLookupLiteral(const Trie* trie, const Zicl_List* literal,
                       uint64_t* results, size_t maxResults);
 
 bool trieScanVariable(Zicl_Val term, char* outVarName, int sizeOutVarName);
