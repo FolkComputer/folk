@@ -1,0 +1,23 @@
+# Removing a clause must keep clauses that are longer than it, and removing a
+# longer clause must keep the shorter clause it shares a prefix with.
+
+Assert! trie keepalive
+Assert! trie prefix probe
+Assert! trie prefix probe extended
+sleep 0.5
+
+# Remove the shorter clause: its extension must survive.
+Retract! trie prefix probe
+sleep 0.5
+assert {[llength [Query! trie prefix probe]] == 0}
+assert {[llength [Query! trie prefix probe extended]] == 1}
+
+# Remove the extension: the shorter clause must survive.
+Assert! trie prefix probe
+sleep 0.5
+Retract! trie prefix probe extended
+sleep 0.5
+assert {[llength [Query! trie prefix probe]] == 1}
+assert {[llength [Query! trie prefix probe extended]] == 0}
+
+Exit! 0

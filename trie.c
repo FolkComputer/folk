@@ -190,6 +190,7 @@ static const Trie* trieAddImpl(const Trie* trie,
         // Subtrie was unchanged by the addition (meaning that the
         // clause is already in the trie). Return the original trie.
         if (newBranch != NULL) {
+            retire(newBranch->key);
             retire(newBranch);
         }
         return trie;
@@ -342,17 +343,30 @@ static const Trie* trieRemoveImpl(bool isLiteral,
                                   int* resultsIdx) {
     int wordc = pattern->nTerms - patternIdx;
     if (wordc == 0) {
-        if (trie->hasValue) {
-            if (*resultsIdx < maxResults) {
-                results[(*resultsIdx)++] = trie->value;
-            }
+        if (!trie->hasValue) return trie;
+        if (*resultsIdx < maxResults) {
+            results[(*resultsIdx)++] = trie->value;
+        }
+        if (trie->branchesCount == 0) {
+            // This node has no children, so it's a leaf.
+            // We'll go ahead and delete it.
             if (trie->key != NULL) {
                 retire(trie->key);
             }
             retire(trie);
             return NULL;
+        } else {
+            // This isn't a leaf, but we still need to remove its
+            // value. So we'll go ahead and COW it with a cleared value.
+            Trie* kept = alloc(SIZEOF_TRIE(trie->branchesCount));
+            memcpy(kept, trie, SIZEOF_TRIE(trie->branchesCount));
+            kept->hasValue = false;
+            kept->value = 0;
+            // No need to free the branches or key, as ownership
+            // has moved to `kept`.
+            retire((void *)trie); /* Const cast */
+            return kept;
         }
-        return trie;
     }
 
     Term* term = pattern->terms[patternIdx];
@@ -425,11 +439,22 @@ static const Trie* trieRemoveImpl(bool isLiteral,
         }
     }
     if (newBranchesCount == 0) {
-        if (trie->key != NULL) {
-            retire(trie->key);
+        // This node has no children, but it might still
+        // have a value for itself.
+        if (trie->hasValue) {
+            Trie* kept = alloc(SIZEOF_TRIE(0));
+            memcpy(kept, trie, SIZEOF_TRIE(0));
+            kept->branchesCount = 0;
+            retire((void *)trie); /* Const cast */
+            return kept;
+        } else {
+            // No children and no value, so it's genuinely dead.
+            if (trie->key != NULL) {
+                retire(trie->key);
+            }
+            retire((void *)trie); /* Const cast */
+            return NULL;
         }
-        retire(trie);
-        return NULL;
     }
 
     Trie* newTrie = alloc(SIZEOF_TRIE(newBranchesCount));
@@ -465,6 +490,7 @@ const Trie* trieRemove(const Trie* trie,
                        Clause* pattern,
                        uint64_t* results, size_t maxResults,
                        int* resultCount) {
+    if (resultCount != NULL) { *resultCount = 0; }
     return trieRemoveImpl(true, trie,
                           alloc, retire,
                           pattern, 0,
