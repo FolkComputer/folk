@@ -334,8 +334,7 @@ static void trieLookupImpl(bool isLiteral,
     }
 }
 
-// Detached subtrees are no longer reachable from the trie, so every node and
-// term in them must be retired.
+// Recursively free `trie` and all its descendents.
 static void trieRetireSubtree(void (*retire)(void*), const Trie* trie) {
     for (int j = 0; j < trie->branchesCount; j++) {
         trieRetireSubtree(retire, trie->branches[j]);
