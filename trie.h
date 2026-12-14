@@ -5,32 +5,12 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
-typedef struct Term Term;
-Term* termNew(const char* s, int len);
-int termLen(const Term* t);
-const char* termPtr(const Term* t);
-bool termEq(const Term* t1, const Term* t2);
-bool termEqString(const Term* t, const char* s);
-
-typedef struct Clause {
-    int32_t nTerms;
-    Term* terms[];
-} Clause;
-Clause* clauseNew(int32_t nTerms);
-Clause* clauseFormat(const char* fmt, ...);
-Clause* clauseDup(Clause* c);
-void clauseFree(Clause* c);
-void clauseFreeBorrowed(Clause* c);
-
-// Caller must free the string.
-char* clauseToString(Clause* c);
-
-bool clauseIsEqual(Clause* a, Clause* b);
+#include <libzicl.h>
 
 typedef struct Trie Trie;
 struct Trie {
-    // This term string is owned by the trie.
-    Term* key;
+    // Trie owns a reference to `key`.
+    Zicl_Val key;
 
     // In practice, we store a statement ref in this slot.
     bool hasValue;
@@ -41,9 +21,13 @@ struct Trie {
 };
 #define SIZEOF_TRIE(CAPACITY_BRANCHES) (sizeof(Trie) + (CAPACITY_BRANCHES)*sizeof(Trie*))
 
-typedef struct Trie Trie;
-
 const Trie* trieNew();
+
+typedef struct TrieAllocator {
+    void *(*alloc)(size_t);
+    void  (*retire)(void*);
+    void  (*retireValue)(Zicl_Val);
+} TrieAllocator;
 
 // The `alloc` parameter is called by the trie functions to
 // heap-allocate memory. This is so that you (the caller) can supply a
@@ -61,29 +45,29 @@ const Trie* trieNew();
 // all the terms in `clause` into trie-owned structures, so the caller
 // doesn't need to worry about ownership.
 const Trie* trieAdd(const Trie* trie,
-                    void *(*alloc)(size_t), void (*retire)(void*),
-                    Clause* c, uint64_t value);
+                    const TrieAllocator* alloc,
+                    const Zicl_List* clause, uint64_t value);
 
 // Returns a new Trie that is `trie` with all clauses matching
 // `pattern` removed. Fills `results` with the values of all removed
 // clauses.
 const Trie* trieRemove(const Trie* trie,
-                       void *(*alloc)(size_t), void (*retire)(void*),
-                       Clause* pattern,
+                       const TrieAllocator* alloc,
+                       Zicl_List* pattern,
                        uint64_t* results, size_t maxResults,
                        int* resultCount);
 
 // Fills `results` with the values of all clauses matching `pattern`.
-int trieLookup(const Trie* trie, Clause* pattern,
+int trieLookup(const Trie* trie, Zicl_List* pattern,
                uint64_t* results, size_t maxResults);
 
 // Only looks for literal matches of `literal` in the trie (does not
 // treat /variable/ as a variable). Used to check for an
 // already-existing statement whenever a statement is inserted.
-int trieLookupLiteral(const Trie* trie, Clause* literal,
+int trieLookupLiteral(const Trie* trie, Zicl_List* literal,
                       uint64_t* results, size_t maxResults);
 
-bool trieScanVariable(Term* term, char* outVarName, int sizeOutVarName);
-bool trieVariableNameIsNonCapturing(const char* varName);
+bool trieScanVariable(Zicl_Val term, char* outVarName, int sizeOutVarName);
+bool trieVariableNameIsNonCapturing(Zicl_Val varName);
 
 #endif
