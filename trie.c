@@ -229,7 +229,7 @@ bool trieScanVariable(const Term* term, char* outVarName, int sizeOutVarName) {
     if (term->buf[term->len - 1] != '/') { return false; }
 
     int varLen = term->len - 2;
-    if (varLen < 1 || varLen > sizeOutVarName) { return false; }
+    if (varLen < 1 || varLen >= sizeOutVarName) { return false; }
 
     for (int i = 0; i < varLen; i++) {
         if (term->buf[1 + i] == ' ') {

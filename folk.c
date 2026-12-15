@@ -1,3 +1,4 @@
+#include "trie.h"
 #define _GNU_SOURCE
 #include <unistd.h>
 #include <stdlib.h>
@@ -104,42 +105,124 @@ typedef struct Environment {
     EnvironmentBinding bindings[];
 } Environment;
 
+static void setBindingName(EnvironmentBinding* binding, const char* name) {
+    size_t len = strlen(name);
+    if (len >= sizeof(binding->name)) { len = sizeof(binding->name) - 1; }
+    memcpy(binding->name, name, len);
+    binding->name[len] = '\0';
+}
+
+static void environmentFree(Jim_Interp* interp, Environment* env) {
+    for (int i = 0; i < env->nBindings; i++) {
+        Jim_FreeNewObj(interp, env->bindings[i].value);
+    }
+    free(env);
+}
+
 // This function lives in folk.c and not trie.c (where most
 // Clause/matching logic lives) because it operates at the Tcl level,
 // building up a mapping of strings to Tcl objects. Caller must free
 // the returned Environment*.
-Environment* clauseUnify(Jim_Interp* interp, Clause* a, Clause* b) {
-    Environment* env = malloc(sizeof(Environment) + sizeof(EnvironmentBinding)*a->nTerms);
+Environment* clauseUnify(Jim_Interp* interp,
+                         const Clause* pattern,
+                         const Clause* statement) {
+    Environment* env = malloc(sizeof(Environment) +
+                              sizeof(EnvironmentBinding)*pattern->nTerms);
     env->nBindings = 0;
 
-    for (int i = 0; i < a->nTerms && i < b->nTerms; i++) {
-        char aVarName[100] = {0}; char bVarName[100] = {0};
-        if (trieScanVariable(a->terms[i], aVarName, sizeof(aVarName))) {
-            if (aVarName[0] == '.' && aVarName[1] == '.' && aVarName[2] == '.') {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, aVarName + 3, sizeof(binding->name) - 3);
-                binding->value = termsToJimObj(interp, b->nTerms - i, &b->terms[i]);
-            } else if (!trieVariableNameIsNonCapturing(aVarName)) {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, aVarName, sizeof(binding->name));
-                binding->value = termToJimObj(interp, b->terms[i]);
+    for (int i = 0; i < pattern->nTerms; i++) {
+        char patternVar[100] = {0};
+        if (trieScanVariable(pattern->terms[i], patternVar, sizeof(patternVar))) {
+            if (patternVar[0] == '.' && patternVar[1] == '.' && patternVar[2] == '.') {
+                // We found a /...rest/, so we'll 1. Unify the suffixes of the pattern
+                // and statement, and 2. Capture everything else.
+
+                // Get the name of the variable following the "...".
+                const char* name = patternVar + 3;
+                // Suffix is the part after the /...rest/ term.
+                int suffixLen = pattern->nTerms - (i + 1);
+                if (statement->nTerms < i + suffixLen) {
+                    // Not enough terms in the statement to unify
+                    // the suffix with.
+                    environmentFree(interp, env);
+                    return NULL;
+                }
+
+                Term* const* patternSuffix = &statement->terms[i + 1];
+                Term* const* statementSuffix = &statement->terms[statement->nTerms - suffixLen];
+                // Try unifying the suffixes.
+                for (int j = 0; j < suffixLen; j++) {
+                    const Term* patternTerm = patternSuffix[j];
+                    const Term* statementTerm = statementSuffix[j];
+
+                    char suffixVar[100] = {0};
+                    if (trieScanVariable(patternTerm, suffixVar, sizeof(suffixVar))) {
+                        if (suffixVar[0] == '.' && suffixVar[1] == '.' && suffixVar[2] == '.') {
+                            // More than one /...rest/ binding is ambiguous.
+                            environmentFree(interp, env);
+                            return NULL;
+                        }
+                        if (!trieVariableNameIsNonCapturing(suffixVar)) {
+                            EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                            setBindingName(binding, suffixVar);
+                            binding->value = termToJimObj(interp, statementTerm);
+                        }
+                    } else if (!termEq(patternTerm, statementTerm)) {
+                        environmentFree(interp, env);
+                        char* patternStr = clauseToString((Clause *)pattern);
+                        char* statementStr = clauseToString((Clause *)statement);
+                        fprintf(stderr,
+                                "clauseUnify: Warning: Matching (%s) against (%s) failed.\n",
+                                patternStr, statementStr);
+                        free(patternStr);
+                        free(statementStr);
+                        return NULL;
+                    }
+                }
+
+                // Now we'll capture everything that was left over.
+                if (!trieVariableNameIsNonCapturing(name)) {
+                    // Not `i + 1`, since we capture whatever is at the
+                    // same position as `/...rest/` on the statement side.
+                    int middleLen = statement->nTerms - i - suffixLen;
+                    EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                    setBindingName(binding, name);
+                    binding->value = middleLen > 0
+                        ? termsToJimObj(interp, middleLen, &statement->terms[i])
+                        : Jim_NewListObj(interp, NULL, 0);
+                }
+                return env;
             }
-        } else if (trieScanVariable(b->terms[i], bVarName, sizeof(bVarName))) {
-            if (bVarName[0] == '.' && bVarName[1] == '.' && bVarName[2] == '.') {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, bVarName + 3, sizeof(binding->name) - 3);
-                binding->value = termsToJimObj(interp, a->nTerms - i, &a->terms[i]);
-            } else if (!trieVariableNameIsNonCapturing(bVarName)) {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, bVarName, sizeof(binding->name));
-                binding->value = termToJimObj(interp, a->terms[i]);
+
+            if (i >= statement->nTerms) {
+                // Nothing more to bind with in the statement term.
+                environmentFree(interp, env);
+                return NULL;
             }
-        } else if (!termEq(a->terms[i], b->terms[i])) {
-            free(env);
-            fprintf(stderr, "clauseUnify: Warning: Unification of (%s) (%s) failed.\n",
-                    clauseToString(a), clauseToString(b));
+
+            if (!trieVariableNameIsNonCapturing(patternVar)) {
+                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                setBindingName(binding, patternVar);
+                binding->value = termToJimObj(interp, statement->terms[i]);
+            }
+        } else if (!(i < statement->nTerms && termEq(pattern->terms[i], statement->terms[i]))) {
+            environmentFree(interp, env);
+            char* patternStr = clauseToString((Clause *)pattern);
+            char* statementStr = clauseToString((Clause *)statement);
+            fprintf(stderr,
+                    "clauseUnify: Warning: Matching (%s) against (%s) failed.\n",
+                    patternStr, statementStr);
+            free(patternStr);
+            free(statementStr);
             return NULL;
         }
+    }
+
+    // Lengths must match exactly, because if we got to this point,
+    // it means there was no /...rest/ binding.
+    if (statement->nTerms != pattern->nTerms) {
+        environmentFree(interp, env);
+        return NULL;
     }
     return env;
 }
@@ -831,7 +914,7 @@ static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
             fprintf(stderr, "runBlock: Too many bindings in env: %d\n",
                     env->nBindings);
             Jim_DecrRefCount(interp, bodyObj);
-            free(env);
+            environmentFree(interp, env);
             return JIM_ERR;
         }
 
