@@ -39,11 +39,12 @@ When the GPU library is /gpuLib/ {
     set cc [C]
     $cc cflags -I./vendor
     $cc include <stdlib.h>
-    $cc extend $gpuLib
+    $cc include <pthread.h>
     $cc code {
         #define VOLK_IMPLEMENTATION
         #include "volk/volk.h"
     }
+    $cc extend $gpuLib
 
     $cc proc initEnumeration {} void {
         FOLK_ENSURE(volkInitialize() == VK_SUCCESS);
