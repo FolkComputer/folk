@@ -390,6 +390,8 @@ typedef struct Db {
     // Primary trie (index) used for queries.
     const Trie* _Atomic clauseToStatementRef;
 
+    DbOnInsertFn onInsert;
+
     // One for each Hold key, which always stores the highest-version
     // held statement for that key. We keep this map so that we can
     // overwrite out-of-date Holds for a key as soon as a newer one
@@ -1071,18 +1073,20 @@ void dbUnlockClauseToStatementRef(Db* db) {
     epochEnd();
 }
 
+void dbSetOnInsertCallback(Db* db, DbOnInsertFn onInsert) {
+    db->onInsert = onInsert;
+}
+
 // Query
-ResultSet* dbQuery(Db* db, Clause* pattern) {
+ResultSet* dbQueryTrie(const Trie* trie, Clause* pattern) {
     ResultSet *resultSet;
     size_t maxResults = 500;
     do {
         resultSet = malloc(SIZEOF_RESULTSET(maxResults));
 
-        epochBegin();
         resultSet->nResults =
-            trieLookup(db->clauseToStatementRef, pattern,
+            trieLookup(trie, pattern,
                        (uint64_t*) resultSet->results, maxResults);
-        epochEnd();
 
         if (resultSet->nResults < maxResults) {
             break;
@@ -1097,6 +1101,13 @@ ResultSet* dbQuery(Db* db, Clause* pattern) {
         free(resultSet);
     } while (true);
 
+    return resultSet;
+}
+
+ResultSet* dbQuery(Db* db, Clause* pattern) {
+    epochBegin();
+    ResultSet* resultSet = dbQueryTrie(db->clauseToStatementRef, pattern);
+    epochEnd();
     return resultSet;
 }
 
@@ -1509,7 +1520,6 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
              !atomic_compare_exchange_weak(&db->clauseToStatementRef,
                                            &oldClauseToStatementRef,
                                            newClauseToStatementRef));
-    epochEnd();
 
     Statement* newStmt = statementAcquire(db, ref);
     assert(newStmt != NULL);
@@ -1522,6 +1532,13 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
         pthread_mutex_unlock(&parentMatch->childStatementsMutex);
         matchRelease(db, parentMatch);
     }
+
+    // Still inside the epoch, so oldClauseToStatementRef remains valid
+    // and immutable for reaction discovery.
+    if (db->onInsert != NULL) {
+        db->onInsert(ref, oldClauseToStatementRef);
+    }
+    epochEnd();
 
     setReusedStatementRef(STATEMENT_REF_NULL);
     return newStmt;
