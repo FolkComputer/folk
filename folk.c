@@ -107,7 +107,7 @@ typedef struct Environment {
 
 static void setBindingName(EnvironmentBinding* binding, const char* name) {
     size_t len = strlen(name);
-    if (len >= sizeof(binding->name)) { len = sizeof(binding->name) - 1; }
+    assert(len <= sizeof(binding->name) - 1); // Need room for null terminator.
     memcpy(binding->name, name, len);
     binding->name[len] = '\0';
 }
@@ -117,6 +117,85 @@ static void environmentFree(Jim_Interp* interp, Environment* env) {
         Jim_FreeNewObj(interp, env->bindings[i].value);
     }
     free(env);
+}
+
+typedef enum {
+    UNIFY_MATCH,
+    UNIFY_NO_MATCH,
+    // Returned if literal terms don't match between `pattern`
+    // and `statement`.
+    UNIFY_INVALID,
+} UnifyResult;
+
+// `env` must have `pattern->nTerms` entries. Caller is responsible for managing
+// `env`'s lifetime, including cleanup on failure.
+static UnifyResult clauseUnifyImpl(Jim_Interp *interp, Environment* env,
+                                   Term* const* pattern, size_t nPattern,
+                                   Term* const* statement, size_t nStatement,
+                                   bool allowRestBinding) {
+    for (int i = 0; i < nPattern; i++) {
+        char patternVar[100] = {0};
+        if (trieScanVariable(pattern[i], patternVar, sizeof(patternVar))) {
+            if (patternVar[0] == '.' && patternVar[1] == '.' && patternVar[2] == '.') {
+                if (!allowRestBinding) return UNIFY_NO_MATCH;
+
+                // We found a /...rest/, so we'll 1. Unify the pattern and
+                // statement suffixes, and 2. Capture everything else.
+
+                // Get the name of the variable following the "...".
+                const char* name = patternVar + 3;
+                // Suffix is the part after the /...rest/ term.
+                int suffixLen = nPattern - (i + 1);
+                if (nStatement < i + suffixLen) return UNIFY_NO_MATCH; // Statement is too short.
+
+                Term* const* patternSuffix = &pattern[i + 1];
+                Term* const* statementSuffix = &statement[nStatement - suffixLen];
+                UnifyResult retcode = clauseUnifyImpl(
+                    interp, env,
+                    patternSuffix, suffixLen,
+                    statementSuffix, suffixLen,
+                    false
+                );
+                if (retcode != UNIFY_MATCH) return retcode;
+
+                // Now we'll capture everything that was left over.
+                if (!trieVariableNameIsNonCapturing(name)) {
+                    // Not `i + 1`, since we capture whatever is at the
+                    // same position as `/...rest/` on the statement side.
+                    int middleLen = nStatement - i - suffixLen;
+                    EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                    setBindingName(binding, name);
+                    binding->value = middleLen > 0
+                        ? termsToJimObj(interp, middleLen, &statement[i])
+                        : Jim_NewListObj(interp, NULL, 0);
+                }
+                // We matched the prefix, suffix, and captured everything
+                // in-between.
+                return UNIFY_MATCH;
+            } else {
+                if (i >= nStatement) {
+                    // Nothing more to bind to in the statement term.
+                    return UNIFY_NO_MATCH;
+                }
+
+                if (!trieVariableNameIsNonCapturing(patternVar)) { // Don't capture /anything/, etc
+                    EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                    setBindingName(binding, patternVar);
+                    binding->value = termToJimObj(interp, statement[i]);
+                }
+            }
+        } else if (!(i < nStatement && termEq(pattern[i], statement[i]))) {
+            return UNIFY_INVALID;
+        }
+    }
+
+    // Lengths must match exactly, because if we got to this point,
+    // it means there was no /...rest/ binding.
+    if (nStatement == nPattern) {
+        return UNIFY_MATCH;
+    } else {
+        return UNIFY_NO_MATCH;
+    }
 }
 
 // This function lives in folk.c and not trie.c (where most
@@ -130,101 +209,30 @@ Environment* clauseUnify(Jim_Interp* interp,
                               sizeof(EnvironmentBinding)*pattern->nTerms);
     env->nBindings = 0;
 
-    for (int i = 0; i < pattern->nTerms; i++) {
-        char patternVar[100] = {0};
-        if (trieScanVariable(pattern->terms[i], patternVar, sizeof(patternVar))) {
-            if (patternVar[0] == '.' && patternVar[1] == '.' && patternVar[2] == '.') {
-                // We found a /...rest/, so we'll 1. Unify the suffixes of the pattern
-                // and statement, and 2. Capture everything else.
-
-                // Get the name of the variable following the "...".
-                const char* name = patternVar + 3;
-                // Suffix is the part after the /...rest/ term.
-                int suffixLen = pattern->nTerms - (i + 1);
-                if (statement->nTerms < i + suffixLen) {
-                    // Not enough terms in the statement to unify
-                    // the suffix with.
-                    environmentFree(interp, env);
-                    return NULL;
-                }
-
-                Term* const* patternSuffix = &statement->terms[i + 1];
-                Term* const* statementSuffix = &statement->terms[statement->nTerms - suffixLen];
-                // Try unifying the suffixes.
-                for (int j = 0; j < suffixLen; j++) {
-                    const Term* patternTerm = patternSuffix[j];
-                    const Term* statementTerm = statementSuffix[j];
-
-                    char suffixVar[100] = {0};
-                    if (trieScanVariable(patternTerm, suffixVar, sizeof(suffixVar))) {
-                        if (suffixVar[0] == '.' && suffixVar[1] == '.' && suffixVar[2] == '.') {
-                            // More than one /...rest/ binding is ambiguous.
-                            environmentFree(interp, env);
-                            return NULL;
-                        }
-                        if (!trieVariableNameIsNonCapturing(suffixVar)) {
-                            EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                            setBindingName(binding, suffixVar);
-                            binding->value = termToJimObj(interp, statementTerm);
-                        }
-                    } else if (!termEq(patternTerm, statementTerm)) {
-                        environmentFree(interp, env);
-                        char* patternStr = clauseToString((Clause *)pattern);
-                        char* statementStr = clauseToString((Clause *)statement);
-                        fprintf(stderr,
-                                "clauseUnify: Warning: Matching (%s) against (%s) failed.\n",
-                                patternStr, statementStr);
-                        free(patternStr);
-                        free(statementStr);
-                        return NULL;
-                    }
-                }
-
-                // Now we'll capture everything that was left over.
-                if (!trieVariableNameIsNonCapturing(name)) {
-                    // Not `i + 1`, since we capture whatever is at the
-                    // same position as `/...rest/` on the statement side.
-                    int middleLen = statement->nTerms - i - suffixLen;
-                    EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                    setBindingName(binding, name);
-                    binding->value = middleLen > 0
-                        ? termsToJimObj(interp, middleLen, &statement->terms[i])
-                        : Jim_NewListObj(interp, NULL, 0);
-                }
-                return env;
-            }
-
-            if (i >= statement->nTerms) {
-                // Nothing more to bind with in the statement term.
-                environmentFree(interp, env);
-                return NULL;
-            }
-
-            if (!trieVariableNameIsNonCapturing(patternVar)) {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                setBindingName(binding, patternVar);
-                binding->value = termToJimObj(interp, statement->terms[i]);
-            }
-        } else if (!(i < statement->nTerms && termEq(pattern->terms[i], statement->terms[i]))) {
+    UnifyResult retcode = clauseUnifyImpl(
+        interp, env,
+        pattern->terms, pattern->nTerms,
+        statement->terms, statement->nTerms,
+        true
+    );
+    switch (retcode) {
+        case UNIFY_MATCH:
+            return env;
+        case UNIFY_NO_MATCH:
             environmentFree(interp, env);
-            char* patternStr = clauseToString((Clause *)pattern);
-            char* statementStr = clauseToString((Clause *)statement);
-            fprintf(stderr,
-                    "clauseUnify: Warning: Matching (%s) against (%s) failed.\n",
+            return NULL;
+        case UNIFY_INVALID: {
+            char* patternStr = clauseToString(pattern);
+            char* statementStr = clauseToString(statement);
+            fprintf(stderr, "clauseUnify: Warning: Unification of (%s) (%s) failed.\n",
                     patternStr, statementStr);
             free(patternStr);
             free(statementStr);
+
+            environmentFree(interp, env);
             return NULL;
         }
     }
-
-    // Lengths must match exactly, because if we got to this point,
-    // it means there was no /...rest/ binding.
-    if (statement->nTerms != pattern->nTerms) {
-        environmentFree(interp, env);
-        return NULL;
-    }
-    return env;
 }
 
 // Assert! the time is 3

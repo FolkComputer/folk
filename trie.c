@@ -94,7 +94,7 @@ void clauseFreeBorrowed(Clause* c) {
     free(c);
 }
 
-char* clauseToString(Clause* c) {
+char* clauseToString(const Clause* c) {
     if (c == NULL) {
         return strdup("<null clause>");
     } else if (c->nTerms <= 0 || c->nTerms > 100) {
