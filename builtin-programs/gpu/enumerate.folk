@@ -1,74 +1,99 @@
-set cc [C]
-$cc cflags -I./vendor
-$cc code {
-    #define VOLK_IMPLEMENTATION
-    #include "volk/volk.h"
+# enumerate.folk --
+#
+#     Discovers available Vulkan displays using the shared GPU instance.
+#     Polls Linux DRM sysfs (/sys/class/drm/card*-*/{status,modes}) once
+#     per second (~46 us) and only invokes Vulkan display enumeration
+#     when connector state changes or a wished display is still missing.
+
+if {![catch {exec pkg-config --exists glfw3}]} {
+    Claim $::thisNode has display glfw with info {name "GLFW (windowed)"}
 }
 
-$cc proc enumerateDisplays {} Jim_Obj* {
-    FOLK_ENSURE(volkInitialize() == VK_SUCCESS);
+fn readSysfsFile {path} {
+    if {[catch {set fd [open $path r]}]} { return "" }
+    try {
+        return [string trim [read $fd]]
+    } finally {
+        close $fd
+    }
+}
 
-    // Create a minimal Vulkan instance for display enumeration.
-    VkInstance instance;
-    {
-        VkInstanceCreateInfo createInfo = {0};
-        createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+fn drmConnectorSnapshot {{drmDir "/sys/class/drm"}} {
+    set snapshot [list]
+    foreach dir [lsort [glob -nocomplain "$drmDir/card*-*"]] {
+        set statusPath "$dir/status"
+        if {![file exists $statusPath]} { continue }
+        lappend snapshot $dir \
+            [readSysfsFile $statusPath] \
+            [readSysfsFile "$dir/modes"]
+    }
+    return $snapshot
+}
 
-        const char* enabledExtensions[] = {
-            VK_KHR_DISPLAY_EXTENSION_NAME,
-            VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
-#ifdef __APPLE__
-            VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
-#endif
-        };
-        createInfo.enabledExtensionCount = sizeof(enabledExtensions)/sizeof(enabledExtensions[0]);
-        createInfo.ppEnabledExtensionNames = enabledExtensions;
+When the GPU library is /gpuLib/ {
+    if {![$gpuLib getSupportsDisplay]} {
+        Claim $::thisNode has had displays enumerated
+        return
+    }
 
-#ifdef __APPLE__
-        createInfo.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-#endif
+    set cc [C]
+    $cc cflags -I./vendor
+    $cc include <stdlib.h>
+    $cc extend $gpuLib
+    $cc code {
+        #define VOLK_IMPLEMENTATION
+        #include "volk/volk.h"
+    }
 
-        VkResult res = vkCreateInstance(&createInfo, NULL, &instance);
-        if (res != VK_SUCCESS) {
-            if (res == VK_ERROR_EXTENSION_NOT_PRESENT) {
-                FOLK_ERROR("Unable to enumerate displays (for example, this doesn't work on macOS)");
+    $cc proc initEnumeration {} void {
+        FOLK_ENSURE(volkInitialize() == VK_SUCCESS);
+        volkLoadInstanceOnly(*instance_ptr());
+    }
+
+    $cc proc enumerateDisplays {} Jim_Obj* {
+        VkPhysicalDevice physicalDevice = *physicalDevice_ptr();
+        Jim_Obj *allDisplaysList = Jim_NewListObj(interp, NULL, 0);
+
+        // Pass a pre-sized buffer to avoid the extra count-only call, which
+        // re-probes connectors (~60 ms) on NVIDIA drivers.
+        VkDisplayPropertiesKHR stackProps[16];
+        VkDisplayPropertiesKHR *displayProps = stackProps;
+        uint32_t displayCount = 16;
+        VkResult res = vkGetPhysicalDeviceDisplayPropertiesKHR(
+            physicalDevice, &displayCount, displayProps);
+        if (res == VK_INCOMPLETE) {
+            res = vkGetPhysicalDeviceDisplayPropertiesKHR(
+                physicalDevice, &displayCount, NULL);
+            if (res != VK_SUCCESS) {
+                Jim_FreeNewObj(interp, allDisplaysList);
+                FOLK_ERROR("Failed vkGetPhysicalDeviceDisplayPropertiesKHR: %s (%d)",
+                           VkResultToString(res), res);
             }
-            FOLK_ERROR("Failed to create Vulkan instance: %d", res);
+            displayProps = malloc(sizeof(VkDisplayPropertiesKHR) * (displayCount ? displayCount : 1));
+            if (displayProps == NULL) {
+                Jim_FreeNewObj(interp, allDisplaysList);
+                FOLK_ERROR("Out of memory enumerating displays");
+            }
+            res = vkGetPhysicalDeviceDisplayPropertiesKHR(
+                physicalDevice, &displayCount, displayProps);
         }
-    }
-
-    volkLoadInstance(instance);
-
-    uint32_t physicalDeviceCount = 0;
-    vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, NULL);
-    if (physicalDeviceCount == 0) {
-        vkDestroyInstance(instance, NULL);
-        return Jim_NewListObj(interp, NULL, 0);
-    }
-
-    VkPhysicalDevice physicalDevices[physicalDeviceCount];
-    vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, physicalDevices);
-
-    Jim_Obj *allDisplaysList = Jim_NewListObj(interp, NULL, 0);
-
-    // Enumerate displays for each physical device
-    for (uint32_t devIdx = 0; devIdx < physicalDeviceCount; devIdx++) {
-        VkPhysicalDevice physicalDevice = physicalDevices[devIdx];
-
-        uint32_t displayCount;
-        vkGetPhysicalDeviceDisplayPropertiesKHR(physicalDevice, &displayCount, NULL);
-
-        VkDisplayPropertiesKHR displayProps[displayCount];
-        vkGetPhysicalDeviceDisplayPropertiesKHR(physicalDevice, &displayCount, displayProps);
+        if (res != VK_SUCCESS) {
+            if (displayProps != stackProps) { free(displayProps); }
+            Jim_FreeNewObj(interp, allDisplaysList);
+            FOLK_ERROR("Failed vkGetPhysicalDeviceDisplayPropertiesKHR: %s (%d)",
+                       VkResultToString(res), res);
+        }
 
         for (uint32_t i = 0; i < displayCount; i++) {
-            uint32_t modeCount;
-            vkGetDisplayModePropertiesKHR(physicalDevice, displayProps[i].display,
-                                          &modeCount, NULL);
+            uint32_t modeCount = 0;
+            res = vkGetDisplayModePropertiesKHR(physicalDevice, displayProps[i].display,
+                                                &modeCount, NULL);
+            if (res != VK_SUCCESS || modeCount == 0) { continue; }
 
             VkDisplayModePropertiesKHR modeProps[modeCount];
-            vkGetDisplayModePropertiesKHR(physicalDevice, displayProps[i].display,
-                                          &modeCount, modeProps);
+            res = vkGetDisplayModePropertiesKHR(physicalDevice, displayProps[i].display,
+                                                &modeCount, modeProps);
+            if (res != VK_SUCCESS) { continue; }
 
             Jim_Obj *modesList = Jim_NewListObj(interp, NULL, 0);
             for (uint32_t j = 0; j < modeCount; j++) {
@@ -89,27 +114,76 @@ $cc proc enumerateDisplays {} Jim_Obj* {
                 displayProps[i].physicalResolution.width,
                 displayProps[i].physicalResolution.height,
                 modesStr);
+            Jim_FreeNewObj(interp, modesList);
 
             Jim_ListAppendElement(interp, allDisplaysList, displayDict);
         }
+
+        if (displayProps != stackProps) { free(displayProps); }
+        return allDisplaysList;
     }
 
-    vkDestroyInstance(instance, NULL);
+    set displayLib [$cc compile]
+    $displayLib initEnumeration
 
-    return allDisplaysList;
-}
-
-set displayLib [$cc compile]
-
-if {![catch {exec pkg-config --exists glfw3}]} {
-    Claim $::thisNode has display glfw with info {name "GLFW (windowed)"}
-}
-
-try {
-    foreach display [$displayLib enumerateDisplays] {
-        Claim $::thisNode has display $display(name) with info $display
+    On unmatch {
+        foreach res [Query! $::thisNode has display /name/ with /...any/] {
+            set name [dict get $res name]
+            if {$name ne "glfw"} {
+                Hold! -on $this -key [list display $name] {}
+            }
+        }
     }
-} finally {
+
+    fn syncDisplays {displayLib this publishedDisplays} {
+        set nextDisplays [dict create]
+        if {[catch {
+            foreach display [$displayLib enumerateDisplays] {
+                set name [dict get $display name]
+                if {$name eq ""} { continue }
+                dict set nextDisplays $name $display
+            }
+        } err]} {
+            puts stderr "gpu/enumerate: $err"
+            return $publishedDisplays
+        }
+
+        dict for {name info} $nextDisplays {
+            if {![dict exists $publishedDisplays $name] ||
+                [dict get $publishedDisplays $name] ne $info} {
+                Hold! -on $this -key [list display $name] \
+                    Claim $::thisNode has display $name with info $info
+            }
+        }
+        dict for {name _} $publishedDisplays {
+            if {![dict exists $nextDisplays $name]} {
+                Hold! -on $this -key [list display $name] {}
+            }
+        }
+        return $nextDisplays
+    }
+
+    set publishedDisplays [dict create]
+    set lastSnapshot [drmConnectorSnapshot]
+    set publishedDisplays [syncDisplays $displayLib $this $publishedDisplays]
     Claim $::thisNode has had displays enumerated
-}
 
+    while true {
+        sleep 1
+
+        set snapshot [drmConnectorSnapshot]
+        set missingWished false
+        foreach w [Query! /someone/ wishes $::thisNode uses display /d/ with /...any/] {
+            set d [dict get $w d]
+            if {$d ne "glfw" && ![dict exists $publishedDisplays $d]} {
+                set missingWished true
+                break
+            }
+        }
+
+        if {$snapshot ne $lastSnapshot || $missingWished} {
+            set lastSnapshot $snapshot
+            set publishedDisplays [syncDisplays $displayLib $this $publishedDisplays]
+        }
+    }
+}
