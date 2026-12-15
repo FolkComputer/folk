@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <assert.h>
 
 #include "trie.h"
 
@@ -141,7 +142,7 @@ const Trie* trieNew() {
 // in it.
 static const Trie* trieAddImpl(const Trie* trie,
                                void *(*alloc)(size_t), void (*retire)(void*),
-                               int32_t nTerms, Term* terms[], uint64_t value) {
+                               int32_t nTerms, Term* const terms[], uint64_t value) {
     if (nTerms == 0) {
         if (trie->hasValue) {
             // This clause is already present.
@@ -160,10 +161,8 @@ static const Trie* trieAddImpl(const Trie* trie,
     // term?
     int j;
     for (j = 0; j < trie->branchesCount; j++) {
-        const Trie* branch = trie->branches[j];
-        if (branch == NULL) { break; }
-
-        if (termEq(branch->key, term)) {
+        assert(trie->branches[j] != NULL);
+        if (termEq(trie->branches[j]->key, term)) {
             break;
         }
     }
@@ -190,6 +189,7 @@ static const Trie* trieAddImpl(const Trie* trie,
         // Subtrie was unchanged by the addition (meaning that the
         // clause is already in the trie). Return the original trie.
         if (newBranch != NULL) {
+            retire(newBranch->key);
             retire(newBranch);
         }
         return trie;
@@ -215,7 +215,7 @@ static const Trie* trieAddImpl(const Trie* trie,
 // in it.
 const Trie* trieAdd(const Trie* trie,
                     void *(*alloc)(size_t), void (*retire)(void*),
-                    Clause* c, uint64_t value) {
+                    const Clause* c, uint64_t value) {
     /* fprintf(stderr, "trieAdd: (%s)\n", clauseToString(c)); */
     const Trie* ret = trieAddImpl(trie, alloc, retire,
                                   c->nTerms, c->terms, value);
@@ -223,7 +223,7 @@ const Trie* trieAdd(const Trie* trie,
 }
 
 
-bool trieScanVariable(Term* term, char* outVarName, int sizeOutVarName) {
+bool trieScanVariable(const Term* term, char* outVarName, int sizeOutVarName) {
     if (term->len < 2) { return false; }
     if (term->buf[0] != '/') { return false; }
     if (term->buf[term->len - 1] != '/') { return false; }
@@ -267,7 +267,7 @@ static void trieLookupAll(const Trie* trie,
 }
 
 static void trieLookupImpl(bool isLiteral,
-                           const Trie* trie, Clause* pattern, int patternIdx,
+                           const Trie* trie, const Clause* pattern, int patternIdx,
                            uint64_t* results, size_t maxResults,
                            int* resultsIdx) {
     int wordc = pattern->nTerms - patternIdx;
@@ -334,25 +334,49 @@ static void trieLookupImpl(bool isLiteral,
     }
 }
 
+// Recursively free `trie` and all its descendents.
+static void trieRetireSubtree(void (*retire)(void*), const Trie* trie) {
+    for (int j = 0; j < trie->branchesCount; j++) {
+        trieRetireSubtree(retire, trie->branches[j]);
+    }
+    if (trie->key != NULL) {
+        retire(trie->key);
+    }
+    retire((void *)trie); /* Const cast */
+}
+
 static const Trie* trieRemoveImpl(bool isLiteral,
                                   const Trie* trie,
                                   void *(*alloc)(size_t), void (*retire)(void*),
-                                  Clause* pattern, int patternIdx,
+                                  const Clause* pattern, int patternIdx,
                                   uint64_t* results, size_t maxResults,
                                   int* resultsIdx) {
     int wordc = pattern->nTerms - patternIdx;
     if (wordc == 0) {
-        if (trie->hasValue) {
-            if (*resultsIdx < maxResults) {
-                results[(*resultsIdx)++] = trie->value;
-            }
+        if (!trie->hasValue) return trie;
+        if (*resultsIdx < maxResults) {
+            results[(*resultsIdx)++] = trie->value;
+        }
+        if (trie->branchesCount == 0) {
+            // This node has no children, so it's a leaf.
+            // We'll go ahead and delete it.
             if (trie->key != NULL) {
                 retire(trie->key);
             }
-            retire(trie);
+            retire((void *)trie); /* Const cast */
             return NULL;
+        } else {
+            // This isn't a leaf, but we still need to remove its
+            // value. So we'll go ahead and COW it with a cleared value.
+            Trie* kept = alloc(SIZEOF_TRIE(trie->branchesCount));
+            memcpy(kept, trie, SIZEOF_TRIE(trie->branchesCount));
+            kept->hasValue = false;
+            kept->value = 0;
+            // No need to free the branches or key, as ownership
+            // has moved to `kept`.
+            retire((void *)trie); /* Const cast */
+            return kept;
         }
-        return trie;
     }
 
     Term* term = pattern->terms[patternIdx];
@@ -364,7 +388,7 @@ static const Trie* trieRemoveImpl(bool isLiteral,
         } else { termType = TERM_TYPE_VARIABLE; }
     } else { termType = TERM_TYPE_LITERAL; }
 
-    const Trie* newBranches[trie->branchesCount];
+    const Trie* newBranches[trie->branchesCount > 0 ? trie->branchesCount : 1];
     int newBranchesCount = 0;
 
     for (int j = 0; j < trie->branchesCount; j++) {
@@ -384,7 +408,7 @@ static const Trie* trieRemoveImpl(bool isLiteral,
             trieLookupAll(trie->branches[j],
                           results, maxResults,
                           resultsIdx);
-            // FIXME: this leaks
+            trieRetireSubtree(retire, trie->branches[j]);
             newBranch = NULL;
 
         } else {
@@ -395,7 +419,7 @@ static const Trie* trieRemoveImpl(bool isLiteral,
                 if (keyVarName[0] == '.' && keyVarName[1] == '.' && keyVarName[2] == '.') {
                     trieLookupAll(trie->branches[j],
                                   results, maxResults, resultsIdx);
-                    // FIXME: this leaks
+                    trieRetireSubtree(retire, trie->branches[j]);
                     newBranch = NULL;
 
                 } else { // Or is the trie node a normal variable?
@@ -425,22 +449,33 @@ static const Trie* trieRemoveImpl(bool isLiteral,
         }
     }
     if (newBranchesCount == 0) {
-        if (trie->key != NULL) {
-            retire(trie->key);
+        // This node has no children, but it might still
+        // have a value for itself.
+        if (trie->hasValue) {
+            Trie* kept = alloc(SIZEOF_TRIE(0));
+            memcpy(kept, trie, SIZEOF_TRIE(0));
+            kept->branchesCount = 0;
+            retire((void *)trie); /* Const cast */
+            return kept;
+        } else {
+            // No children and no value, so it's genuinely dead.
+            if (trie->key != NULL) {
+                retire(trie->key);
+            }
+            retire((void *)trie); /* Const cast */
+            return NULL;
         }
-        retire(trie);
-        return NULL;
     }
 
     Trie* newTrie = alloc(SIZEOF_TRIE(newBranchesCount));
     memcpy(newTrie, trie, SIZEOF_TRIE(0));
     newTrie->branchesCount = newBranchesCount;
     memcpy(newTrie->branches, newBranches, newBranchesCount*sizeof(Trie*));
-    retire(trie);
+    retire((void *)trie); /* Const cast */
     return newTrie;
 }
 
-int trieLookup(const Trie* trie, Clause* pattern,
+int trieLookup(const Trie* trie, const Clause* pattern,
                uint64_t* results, size_t maxResults) {
     int resultCount = 0;
     trieLookupImpl(false, trie, pattern, 0,
@@ -450,7 +485,7 @@ int trieLookup(const Trie* trie, Clause* pattern,
     return resultCount;
 }
 
-int trieLookupLiteral(const Trie* trie, Clause* pattern,
+int trieLookupLiteral(const Trie* trie, const Clause* pattern,
                       uint64_t* results, size_t maxResults) {
     int resultCount = 0;
     trieLookupImpl(true, trie, pattern, 0,
@@ -462,12 +497,25 @@ int trieLookupLiteral(const Trie* trie, Clause* pattern,
 // Note: does _literal_ matching only, for now.
 const Trie* trieRemove(const Trie* trie,
                        void *(*alloc)(size_t), void (*retire)(void*),
-                       Clause* pattern,
+                       const Clause* pattern,
                        uint64_t* results, size_t maxResults,
                        int* resultCount) {
-    return trieRemoveImpl(true, trie,
-                          alloc, retire,
-                          pattern, 0,
-                          results, maxResults,
-                          resultCount);
+    if (resultCount != NULL) { *resultCount = 0; }
+    const Trie* newTrie = trieRemoveImpl(true, trie,
+                                         alloc, retire,
+                                         pattern, 0,
+                                         results, maxResults,
+                                         resultCount);
+    if (newTrie == NULL) {
+        // An empty root still exists, so we'll return a empty trie.
+        Trie* empty = alloc(SIZEOF_TRIE(0));
+        *empty = (Trie) {
+            .key = NULL,
+            .hasValue = false,
+            .value = 0,
+            .branchesCount = 0
+        };
+        return empty;
+    }
+    return newTrie;
 }
