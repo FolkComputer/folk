@@ -1,0 +1,324 @@
+# The shlorp: picking a window up off the Mac desktop and dropping it
+# into a blank window sheet.
+#
+# - Point a window picker at a window in a Mac desktop stream and hold
+#   still for a moment (a ring fills up around the whisker tip).
+# - The window is "shlorped": it's sucked off the desktop, stretching
+#   and pinching, and plops into the nearest empty window sheet.
+# - If there's no empty sheet on the table, the window rides on the
+#   picker's whisker until you point the picker at a sheet.
+# - Hold the picker still on a sheet that already has a window to pick
+#   that window back up (and move it to another sheet).
+#
+# State is kept in held statements (so it's visible on the web
+# Statements page):
+#   window picker /p/ dwell /state/             {target .. since .. fired ..}
+#   window picker /p/ is carrying /info/        {win .. from .. since ..}
+#   window sheet /s/ is shlorping /info/        {win .. from .. since .. display ..}
+#   window sheet /s/ contains mac window /win/  (saved across restarts)
+
+set dwellSeconds 1.2
+set shlorpSeconds 0.8
+set pickupSeconds 0.45
+set lostGraceSeconds 0.4
+set shlorpColor {1 0.55 0.1 1}
+
+# Renders a Mac window (live if we have frames for it yet, otherwise
+# a snapshot cut out of the desktop stream) into an arbitrary quad.
+# The controller below claims these every frame while animating.
+When mac window /id/ is drawn at /quad/ on display /disp/ layer /layer/ {
+    Wish -keep 1000ms mac window $id is streamed
+    When -atomically mac window $id has frame /im/ {
+        Wish to draw a warped image onto $disp with image $im corners $quad layer $layer
+    }
+    When /nobody/ claims mac window $id has frame /anything/ {
+        Wish mac window $id has snapshot
+        When mac window $id has snapshot /snap/ {
+            Wish to draw a warped image onto $disp with image $snap corners $quad layer $layer
+        }
+    }
+}
+
+# Until the per-window stream warms up, cut the window out of the
+# desktop stream.
+When the mac desktop geometry library is /geom/ &\
+     the image library is /imageLib/ &\
+     /someone/ wishes mac window /id/ has snapshot &\
+     the mac desktop has screen /screen/ windows /windows/ &\
+     the mac desktop has frame /im/ {
+    set win [$geom findWindow $windows $id]
+    if {$win eq {}} { return }
+    set iw [$imageLib Image_width $im]; set ih [$imageLib Image_height $im]
+    set sx [expr {double($iw) / [dict get $screen width]}]
+    set sy [expr {double($ih) / [dict get $screen height]}]
+    set x0 [expr {int([$geom clamp [expr {[dict get $win x] * $sx}] 0 [expr {$iw - 1}]])}]
+    set y0 [expr {int([$geom clamp [expr {[dict get $win y] * $sy}] 0 [expr {$ih - 1}]])}]
+    set x1 [expr {int([$geom clamp [expr {([dict get $win x] + [dict get $win w]) * $sx}] 1 $iw])}]
+    set y1 [expr {int([$geom clamp [expr {([dict get $win y] + [dict get $win h]) * $sy}] 1 $ih])}]
+    if {$x1 - $x0 < 2 || $y1 - $y0 < 2} { return }
+    set snap [$imageLib copyCrop $im $x0 $y0 [expr {$x1 - $x0}] [expr {$y1 - $y0}]]
+    Claim mac window $id has snapshot $snap \
+        -destructor [list $imageLib imageFree $snap]
+}
+
+When the mac desktop geometry library is /geom/ &\
+     the mac desktop command sender is /macDesktopCommand/ &\
+     the mac desktop server url is /url/ {
+    fn macDesktopCommand
+
+    # Helpers (fns, not procs, so the clock handler below can call
+    # them from whatever thread it runs on).
+    fn stateOf {pattern varName} {
+        set results [Query! {*}$pattern]
+        if {[llength $results] == 0} { return {} }
+        dict get [lindex $results 0] $varName
+    }
+    fn windowAspect {win} {
+        set h [dict get $win h]
+        if {$h <= 0} { return 1.0 }
+        expr {double([dict get $win w]) / $h}
+    }
+    # The destination quad for a window going into a sheet.
+    fn sheetTarget {s disp win} {
+        set results [Query! window sheet $s has quad /quad/ on display $disp with size /size/]
+        if {[llength $results] == 0} { return {} }
+        set r [lindex $results 0]
+        lassign [dict get $r size] physW physH
+        if {$physH <= 0} { return {} }
+        $geom fitAspect [dict get $r quad] [windowAspect $win] [expr {$physW / $physH}]
+    }
+    # A small window-shaped quad hanging off the picker's whisker tip.
+    fn quadAtTip {tip win} {
+        set aspect [windowAspect $win]
+        set w 180.0
+        set h [expr {$w / $aspect}]
+        if {$h > 140.0} { set h 140.0; set w [expr {$h * $aspect}] }
+        lassign $tip x y
+        $geom quadAround [list $x [expr {$y - $h/2.0 - 14}]] $w $h
+    }
+
+    When -serially the clock time is /t/ {
+        set pickers [Query! window picker /p/ has tip /tip/ on display /disp/]
+        set carries [Query! window picker /p/ is carrying /info/]
+        set shlorps [Query! window sheet /s/ is shlorping /info/]
+        set dwells [Query! window picker /p/ dwell /state/]
+
+        set desiredHighlight none
+
+        # 1. Dwell timers and what happens when they fire.
+        set tips [dict create]
+        foreach pr $pickers {
+            set p [dict get $pr p]; set tip [dict get $pr tip]; set disp [dict get $pr disp]
+            dict set tips $p [list $tip $disp]
+            set carry [stateOf [list window picker $p is carrying /info/] info]
+
+            set target {}
+            set sheetHits [Query! window picker $p points at window sheet /s/ on display $disp]
+            set winHits [Query! window picker $p points at mac window /win/ at /quad/ on display $disp]
+            set hitSheet [expr {[llength $sheetHits] > 0 ? [dict get [lindex $sheetHits 0] s] : ""}]
+            if {$carry ne {} && [dict exists $carry fromSheet] &&
+                [dict get $carry fromSheet] ne $hitSheet} {
+                # It has left the sheet it took this window out of, so
+                # it may drop it back in there now.
+                dict unset carry fromSheet
+                Hold! -on mac-desktop -key [list carry $p] \
+                    Claim window picker $p is carrying $carry
+            }
+            if {$hitSheet ne ""} {
+                set s $hitSheet
+                if {$carry ne {} && ![dict exists $carry fromSheet]} {
+                    # Carrying a window onto a sheet: drop it right in.
+                    set win [dict get $carry win]
+                    set from [quadAtTip $tip $win]
+                    Hold! -on mac-desktop -save -key [list sheet $s] \
+                        Claim window sheet $s contains mac window $win
+                    Hold! -on mac-desktop -key [list shlorp $s] \
+                        Claim window sheet $s is shlorping \
+                            [dict create win $win from $from since $t display $disp]
+                    Hold! -on mac-desktop -key [list carry $p] {}
+                    continue
+                }
+                set target [list sheet $s]
+            } elseif {[llength $winHits] > 0} {
+                set win [dict get [lindex $winHits 0] win]
+                set target [list window [dict get $win id]]
+                if {$carry eq {}} { set desiredHighlight [dict get $win id] }
+            }
+
+            set state [stateOf [list window picker $p dwell /state/] state]
+            if {$target eq {}} {
+                # Tags jitter and claims blink, so only forget what we
+                # were pointing at once it's been gone for a moment.
+                if {$state eq {}} { continue }
+                if {![dict exists $state lostAt]} {
+                    dict set state lostAt $t
+                    Hold! -on mac-desktop -key [list dwell $p] \
+                        Claim window picker $p dwell $state
+                } elseif {$t - [dict get $state lostAt] > $lostGraceSeconds} {
+                    Hold! -on mac-desktop -key [list dwell $p] {}
+                }
+                continue
+            }
+            if {$state ne {} && [dict exists $state lostAt]} {
+                if {[dict get $state target] eq $target} {
+                    # It came back: carry on as if it never left (the
+                    # dwell time includes the blink).
+                    dict unset state lostAt
+                    Hold! -on mac-desktop -key [list dwell $p] \
+                        Claim window picker $p dwell $state
+                }
+            }
+            if {$state eq {} || [dict get $state target] ne $target} {
+                Hold! -on mac-desktop -key [list dwell $p] \
+                    Claim window picker $p dwell [dict create target $target since $t fired 0]
+                continue
+            }
+            if {[dict get $state fired]} { continue }
+
+            set fraction [expr {($t - [dict get $state since]) / $dwellSeconds}]
+            if {$fraction < 1.0} {
+                # Progress ring around the whisker tip.
+                if {$fraction > 0.08} {
+                    Wish to draw a line onto $disp \
+                        with points [$geom arcPoints $tip 20 $fraction] \
+                        width 5 color $shlorpColor layer 6
+                }
+                continue
+            }
+
+            # Fire!
+            dict set state fired 1
+            Hold! -on mac-desktop -key [list dwell $p] \
+                Claim window picker $p dwell $state
+
+            if {[lindex $target 0] eq "window"} {
+                set winHit [lindex $winHits 0]
+                set win [dict get $winHit win]
+                set from [dict get $winHit quad]
+                macDesktopCommand $url "/shlorp?id=[dict get $win id]"
+
+                # Nearest empty sheet on this display, if any.
+                set best {}; set bestDist {}
+                foreach sr [Query! window sheet /s/ has quad /quad/ on display $disp with size /size/] {
+                    set s [dict get $sr s]
+                    if {[llength [Query! window sheet $s contains mac window /w/]] > 0} { continue }
+                    if {[llength [Query! window sheet $s is shlorping /i/]] > 0} { continue }
+                    set d [$geom dist [$geom centroid [dict get $sr quad]] $tip]
+                    if {$best eq {} || $d < $bestDist} { set best $s; set bestDist $d }
+                }
+                if {$best ne {}} {
+                    Hold! -on mac-desktop -save -key [list sheet $best] \
+                        Claim window sheet $best contains mac window $win
+                    Hold! -on mac-desktop -key [list shlorp $best] \
+                        Claim window sheet $best is shlorping \
+                            [dict create win $win from $from since $t display $disp]
+                } else {
+                    Hold! -on mac-desktop -key [list carry $p] \
+                        Claim window picker $p is carrying \
+                            [dict create win $win from $from since $t]
+                }
+            } elseif {[lindex $target 0] eq "sheet"} {
+                # Pick a window back up out of a sheet.
+                set s [lindex $target 1]
+                set contents [Query! window sheet $s contains mac window /win/]
+                if {[llength $contents] == 0} { continue }
+                set win [dict get [lindex $contents 0] win]
+                set from [sheetTarget $s $disp $win]
+                if {$from eq {}} { set from [quadAtTip $tip $win] }
+                Hold! -on mac-desktop -save -key [list sheet $s] {}
+                Hold! -on mac-desktop -key [list carry $p] \
+                    Claim window picker $p is carrying \
+                        [dict create win $win from $from since $t fromSheet $s]
+            }
+        }
+
+        # Forget dwell state of pickers that left the table.
+        foreach dr $dwells {
+            if {![dict exists $tips [dict get $dr p]]} {
+                Hold! -on mac-desktop -key [list dwell [dict get $dr p]] {}
+            }
+        }
+
+        # 2. Windows riding on a picker's whisker.
+        foreach cr $carries {
+            set p [dict get $cr p]; set info [dict get $cr info]
+            # If the picker is off the table (or its tag flickered), it
+            # keeps holding the window until it comes back.
+            if {![dict exists $tips $p]} { continue }
+            lassign [dict get $tips $p] tip disp
+            set win [dict get $info win]
+            set dst [quadAtTip $tip $win]
+            set tt [expr {($t - [dict get $info since]) / $pickupSeconds}]
+            if {$tt < 1.0} {
+                set quad [$geom shlorpQuad [dict get $info from] $dst $tt]
+            } else {
+                set quad $dst
+            }
+            Claim mac window [dict get $win id] is drawn at $quad on display $disp layer 5
+            Wish to draw a line onto $disp with points [$geom closedPolyline $quad] \
+                width 3 color $shlorpColor layer 6
+        }
+
+        # 3. Windows flying into sheets.
+        foreach sr $shlorps {
+            set s [dict get $sr s]; set info [dict get $sr info]
+            set win [dict get $info win]; set disp [dict get $info display]
+            set tt [expr {($t - [dict get $info since]) / $shlorpSeconds}]
+            set dst [sheetTarget $s $disp $win]
+            if {$tt >= 1.0 || $dst eq {}} {
+                Hold! -on mac-desktop -key [list shlorp $s] {}
+                continue
+            }
+            set from [dict get $info from]
+            set quad [$geom shlorpQuad $from $dst $tt]
+            Claim mac window [dict get $win id] is drawn at $quad on display $disp layer 5
+            # Motion smear: a couple of ghost outlines trailing behind.
+            foreach lag {0.07 0.14} width {3 2} {
+                set ghostT [expr {$tt - $lag}]
+                if {$ghostT <= 0} { continue }
+                Wish to draw a line onto $disp \
+                    with points [$geom closedPolyline [$geom shlorpQuad $from $dst $ghostT]] \
+                    width $width color [list 1 0.55 0.1 [expr {0.8 - 3*$lag}]] layer 4
+            }
+            # Where it was ripped off from, briefly.
+            if {$tt < 0.5} {
+                Wish to draw a line onto $disp with points [$geom closedPolyline $from] \
+                    width 2 color {1 0.55 0.1 0.6} layer 4
+            }
+        }
+
+        # 4. Sheets that resize their real Mac window to match the
+        #    paper (opt-in: `Claim window sheet S resizes its mac window`).
+        foreach rr [Query! window sheet /s/ resizes its mac window] {
+            set s [dict get $rr s]
+            set contents [Query! window sheet $s contains mac window /win/]
+            set sizes [Query! window sheet $s has quad /quad/ on display /disp/ with size /size/]
+            if {[llength $contents] == 0 || [llength $sizes] == 0} { continue }
+            set win [dict get [lindex $contents 0] win]
+            lassign [dict get [lindex $sizes 0] size] physW physH
+            set ppm [stateOf {the mac desktop points per meter is /ppm/} ppm]
+            if {$ppm eq {}} { set ppm 4000.0 }
+            set want [list [expr {int($physW * $ppm)}] [expr {int($physH * $ppm)}]]
+            if {[lindex $want 0] < 200 || [lindex $want 1] < 150} { continue }
+            set last [stateOf [list window sheet $s requested mac window size /req/] req]
+            if {$last ne {}} {
+                lassign [dict get $last size] lw lh
+                set change [expr {abs([lindex $want 0] - $lw) / double($lw) +
+                                  abs([lindex $want 1] - $lh) / double($lh)}]
+                if {$change < 0.05 || $t - [dict get $last at] < 0.5} { continue }
+            }
+            macDesktopCommand $url "/resize?id=[dict get $win id]&w=[lindex $want 0]&h=[lindex $want 1]"
+            Hold! -on mac-desktop -key [list resize $s] \
+                Claim window sheet $s requested mac window size [dict create size $want at $t]
+        }
+
+        # 5. Keep the highlight on the Mac in sync with the picker.
+        set current [stateOf {the mac highlight is /id/} id]
+        if {$current eq {}} { set current none }
+        if {$current ne $desiredHighlight} {
+            macDesktopCommand $url "/highlight?id=$desiredHighlight"
+            Hold! -on mac-desktop -key highlight Claim the mac highlight is $desiredHighlight
+        }
+    }
+
+}

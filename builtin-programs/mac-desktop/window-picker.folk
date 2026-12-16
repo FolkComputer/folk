@@ -1,0 +1,84 @@
+# The window picker: a small page with a whisker sticking out of its
+# top edge. Point the whisker at a window in a Mac desktop stream and
+# that window gets highlighted (on the table, and on the Mac itself).
+# Hold still and it gets "shlorped" up and into a blank window sheet.
+# (The shlorping itself lives in shlorp.folk.)
+#
+#     Claim $this is a window picker
+#
+# Claims:
+#   window picker /p/ has tip /tip/ on display /disp/
+#   window picker /p/ points at mac window /win/ at /quad/ on display /disp/
+#       (win is a dict: id app title x y w h ...; quad is where the
+#        window is in the desktop stream, in display pixels)
+#   window picker /p/ points at window sheet /s/ on display /disp/
+
+set pickerColor {1 0.55 0.1 1}
+
+When /p/ is a window picker {
+    Wish $p has mac display quad
+    Wish -keep 500ms the mac window list is polled
+}
+
+When the mac desktop geometry library is /geom/ &\
+     /p/ is a window picker &\
+     /p/ has mac display quad /pts/ on display /disp/ with vertices /verts/ {
+    lassign $pts tl tr br bl
+    set top [$geom lerpv $tl $tr 0.5]
+    set bottom [$geom lerpv $bl $br 0.5]
+    set upPx [$geom vsub $top $bottom]
+    set pageHeightPx [$geom vlen $upPx]
+    if {$pageHeightPx < 1} { return }
+    # Whisker is ~70% of the page height, but always visible.
+    set whiskerPx [::math::max 60.0 [expr {0.7 * $pageHeightPx}]]
+    set tip [$geom vadd $top [$geom vscale [expr {$whiskerPx / $pageHeightPx}] $upPx]]
+
+    Claim window picker $p has tip $tip on display $disp
+
+    Wish to draw a line onto $disp with points [list $top $tip] \
+        width 4 color $pickerColor layer 4
+    Wish to draw a circle onto $disp with center $tip radius 9 \
+        thickness 3 color $pickerColor filled false layer 4
+    Wish to draw text onto $disp with position [$geom centroid $pts] \
+        text "window\npicker" scale [::math::max 10.0 [expr {$pageHeightPx * 0.12}]] \
+        radians [$geom textRadians $pts] color $pickerColor layer 4
+}
+
+# Is the whisker over a window on a Mac desktop page?
+When the mac desktop geometry library is /geom/ &\
+     window picker /p/ has tip /tip/ on display /disp/ &\
+     mac desktop page /d/ shows the screen at /screenQuad/ on display /disp/ &\
+     the mac desktop has screen /screen/ windows /windows/ {
+    lassign [$geom invBilerp $screenQuad $tip] u v
+    if {$u < 0 || $u > 1 || $v < 0 || $v > 1} { return }
+
+    set sw [dict get $screen width]
+    set sh [dict get $screen height]
+    set win [$geom windowAt $windows [expr {$u * $sw}] [expr {$v * $sh}]]
+    if {$win eq {}} { return }
+
+    set winQuad [$geom windowQuad $screenQuad $sw $sh $win]
+    Claim window picker $p points at mac window $win at $winQuad on display $disp
+
+    # Highlight it on the table.
+    Wish to draw a line onto $disp with points [$geom closedPolyline $winQuad] \
+        width 6 color $pickerColor layer 3
+    set label [dict getdef $win app ""]
+    set title [dict getdef $win title ""]
+    if {$title ne ""} { append label " — $title" }
+    if {[string length $label] > 60} { set label "[string range $label 0 58]…" }
+    lassign [$geom size $winQuad] wqW wqH
+    set labelScale [::math::max 10.0 [::math::min 22.0 [expr {$wqH * 0.08}]]]
+    Wish to draw text onto $disp with \
+        position [$geom aboveTop $winQuad [expr {$labelScale * 0.8}]] \
+        text $label scale $labelScale radians [$geom textRadians $winQuad] \
+        color $pickerColor layer 3
+}
+
+# Is the whisker over a window sheet?
+When the mac desktop geometry library is /geom/ &\
+     window picker /p/ has tip /tip/ on display /disp/ &\
+     window sheet /s/ has quad /sheetQuad/ on display /disp/ with size /size/ {
+    if {![$geom inside $sheetQuad $tip]} { return }
+    Claim window picker $p points at window sheet $s on display $disp
+}

@@ -1,0 +1,244 @@
+# Geometry helpers for the Mac desktop programs (desktop stream,
+# window picker, window sheets, shlorp animation).
+#
+# Conventions:
+#  - A "quad" here is a list of 4 points {topLeft topRight bottomRight
+#    bottomLeft}. Points are lists of 2 numbers (display pixels) unless
+#    noted (the 3D helpers take lists of 3 numbers, in meters).
+#  - (u, v) are bilinear coordinates inside a quad: (0, 0) is
+#    topLeft, (1, 1) is bottomRight.
+#
+# See docs/mac-desktop.md for the whole feature.
+
+set macGeom [library create macGeom {
+    proc vadd {a b} { lmap x $a y $b { expr {$x + $y} } }
+    proc vsub {a b} { lmap x $a y $b { expr {$x - $y} } }
+    proc vscale {s a} { lmap x $a { expr {$s * $x} } }
+    proc dot {a b} {
+        set sum 0.0
+        foreach x $a y $b { set sum [expr {$sum + $x*$y}] }
+        return $sum
+    }
+    proc vlen {a} { expr {sqrt([dot $a $a])} }
+    proc vnorm {a} {
+        set l [vlen $a]
+        if {$l < 1e-12} { return [lmap x $a { expr {0.0} }] }
+        vscale [expr {1.0/$l}] $a
+    }
+    proc dist {a b} { vlen [vsub $a $b] }
+
+    proc clamp {x lo hi} {
+        expr {$x < $lo ? $lo : ($x > $hi ? $hi : $x)}
+    }
+    proc lerp {a b t} { expr {$a + ($b - $a)*$t} }
+    # Works for points of any dimension.
+    proc lerpv {p q t} { lmap a $p b $q { expr {$a + ($b - $a)*$t} } }
+
+    # Point at (u, v) inside the quad.
+    proc bilerp {quad u v} {
+        lassign $quad tl tr br bl
+        lerpv [lerpv $tl $tr $u] [lerpv $bl $br $u] $v
+    }
+    # The sub-quad of quad spanning (u0, v0) to (u1, v1).
+    proc subQuad {quad u0 v0 u1 v1} {
+        list [bilerp $quad $u0 $v0] [bilerp $quad $u1 $v0] \
+             [bilerp $quad $u1 $v1] [bilerp $quad $u0 $v1]
+    }
+
+    # Inverse of bilerp (2D only), by Newton's method. Returns {u v};
+    # the point is inside the quad iff both are in [0, 1].
+    proc invBilerp {quad p} {
+        lassign $quad tl tr br bl
+        lassign $p px py
+        set dTop [vsub $tr $tl]; set dBottom [vsub $br $bl]
+        set dLeft [vsub $bl $tl]; set dRight [vsub $br $tr]
+        set u 0.5; set v 0.5
+        for {set i 0} {$i < 16} {incr i} {
+            lassign [bilerp $quad $u $v] x y
+            set ex [expr {$x - $px}]; set ey [expr {$y - $py}]
+            lassign [lerpv $dTop $dBottom $v] dxu dyu
+            lassign [lerpv $dLeft $dRight $u] dxv dyv
+            set det [expr {$dxu*$dyv - $dxv*$dyu}]
+            if {abs($det) < 1e-12} { break }
+            set du [expr {($dyv*$ex - $dxv*$ey) / $det}]
+            set dv [expr {($dxu*$ey - $dyu*$ex) / $det}]
+            set u [expr {$u - $du}]; set v [expr {$v - $dv}]
+            if {abs($du) + abs($dv) < 1e-9} { break }
+        }
+        list $u $v
+    }
+    proc inside {quad p} {
+        lassign [invBilerp $quad $p] u v
+        expr {$u >= 0.0 && $u <= 1.0 && $v >= 0.0 && $v <= 1.0}
+    }
+
+    proc centroid {quad} {
+        lassign $quad a b c d
+        vscale 0.25 [vadd [vadd $a $b] [vadd $c $d]]
+    }
+    # Average {width height} of the quad (in whatever units its points are).
+    proc size {quad} {
+        lassign $quad tl tr br bl
+        list [expr {([dist $tl $tr] + [dist $bl $br]) / 2.0}] \
+             [expr {([dist $tl $bl] + [dist $tr $br]) / 2.0}]
+    }
+    # Text rotation (for `Wish to draw text ... radians`) that makes
+    # text read along the quad's top edge.
+    proc textRadians {quad} {
+        lassign [vsub [lindex $quad 1] [lindex $quad 0]] dx dy
+        expr {-atan2($dy, $dx)}
+    }
+    # A point just outside the quad's top edge, offset by px pixels.
+    proc aboveTop {quad px} {
+        lassign $quad tl tr br bl
+        set mid [lerpv $tl $tr 0.5]
+        vadd $mid [vscale $px [vnorm [vsub $tl $bl]]]
+    }
+    proc closedPolyline {quad} { list {*}$quad [lindex $quad 0] }
+
+    # Largest centered sub-quad of quad that has aspect ratio
+    # contentAspect (= width/height). quadAspect is the true aspect of
+    # the quad (e.g. physical, in meters); if not given, it is measured
+    # from the quad itself.
+    proc fitAspect {quad contentAspect {quadAspect {}}} {
+        if {$quadAspect eq {}} {
+            lassign [size $quad] w h
+            if {$h <= 0} { return $quad }
+            set quadAspect [expr {double($w) / $h}]
+        }
+        if {$contentAspect <= 0 || $quadAspect <= 0} { return $quad }
+        if {$contentAspect > $quadAspect} {
+            set f [expr {$quadAspect / double($contentAspect)}]
+            return [subQuad $quad 0.0 [expr {(1.0-$f)/2}] 1.0 [expr {(1.0+$f)/2}]]
+        } else {
+            set f [expr {double($contentAspect) / $quadAspect}]
+            return [subQuad $quad [expr {(1.0-$f)/2}] 0.0 [expr {(1.0+$f)/2}] 1.0]
+        }
+    }
+
+    # Scales the quad about its centroid.
+    proc scaleAbout {quad s {c {}}} {
+        if {$c eq {}} { set c [centroid $quad] }
+        lmap p $quad { vadd $c [vscale $s [vsub $p $c]] }
+    }
+
+    # A small quad of size w x h px centered at p (axis-aligned).
+    proc quadAround {p w h} {
+        lassign $p x y
+        set hw [expr {$w/2.0}]; set hh [expr {$h/2.0}]
+        list [list [expr {$x-$hw}] [expr {$y-$hh}]] [list [expr {$x+$hw}] [expr {$y-$hh}]] \
+             [list [expr {$x+$hw}] [expr {$y+$hh}]] [list [expr {$x-$hw}] [expr {$y+$hh}]]
+    }
+
+    proc easeInOutCubic {t} {
+        expr {$t < 0.5 ? 4*$t*$t*$t : 1 - pow(-2*$t + 2, 3)/2}
+    }
+    proc easeOutBack {t} {
+        set c1 1.70158; set c3 [expr {$c1 + 1}]
+        expr {1 + $c3*pow($t - 1, 3) + $c1*pow($t - 1, 2)}
+    }
+
+    # The shlorp: where the flying window is at time t in [0, 1], when
+    # flying from quad src to quad dst.
+    #
+    # Corners that face the destination leave first and the trailing
+    # corners catch up later, so the window stretches out like it's
+    # being slurped through a straw; it also pinches thinner mid-flight
+    # and lands with a little wobble.
+    proc shlorpQuad {src dst t} {
+        set t [clamp $t 0.0 1.0]
+        set cs [centroid $src]
+        set dir [vnorm [vsub [centroid $dst] $cs]]
+        set stagger 0.4
+
+        set quad [list]
+        foreach s $src d $dst {
+            set lead [dot [vnorm [vsub $s $cs]] $dir]
+            set delay [expr {$stagger * (1.0 - $lead) / 2.0}]
+            set lt [clamp [expr {($t - $delay) / (1.0 - $stagger)}] 0.0 1.0]
+            lappend quad [lerpv $s $d [easeInOutCubic $lt]]
+        }
+
+        # Pinch toward the middle of the flight, then plop.
+        set pi 3.14159265358979
+        set flight [clamp [expr {$t / 0.85}] 0.0 1.0]
+        set pinch [expr {1.0 - 0.55*sin($pi*$flight)}]
+        if {$t > 0.85} {
+            set pinch [expr {$pinch + 0.08*sin($pi*($t - 0.85)/0.15)}]
+        }
+        scaleAbout $quad $pinch
+    }
+
+    # Given the 3D vertices (topLeft topRight bottomRight bottomLeft)
+    # of a top-left handle and a bottom-right handle, returns
+    # {quad3d width height}: the rectangle spanned from the top-left
+    # handle's top-left corner to the bottom-right handle's
+    # bottom-right corner, oriented like the top-left handle. Width
+    # and height are in the units of the input (meters).
+    proc spanQuad {tlVertices brVertices} {
+        lassign $tlVertices tl tr br bl
+        set ux [vnorm [vsub $tr $tl]]
+        set vy [vnorm [vsub $bl $tl]]
+        set p0 $tl
+        set p1 [lindex $brVertices 2]
+        set d [vsub $p1 $p0]
+        set w [dot $d $ux]
+        set h [dot $d $vy]
+        set quad [list $p0 \
+                      [vadd $p0 [vscale $w $ux]] \
+                      [vadd $p0 [vadd [vscale $w $ux] [vscale $h $vy]]] \
+                      [vadd $p0 [vscale $h $vy]]]
+        list $quad $w $h
+    }
+
+    # Physical {width height} of a 3D quad.
+    proc size3d {quad} { size $quad }
+
+    # Windows is a list of dicts (front-to-back) with keys id x y w h
+    # layer; x y w h are in screen points. Returns the frontmost
+    # normal (layer 0) window under (x, y), or {} if none.
+    proc windowAt {windows x y} {
+        foreach win $windows {
+            if {[dict getdef $win layer 0] != 0} { continue }
+            set wx [dict get $win x]; set wy [dict get $win y]
+            set ww [dict get $win w]; set wh [dict get $win h]
+            if {$ww < 40 || $wh < 40} { continue }
+            if {$x >= $wx && $x <= $wx + $ww && $y >= $wy && $y <= $wy + $wh} {
+                return $win
+            }
+        }
+        return {}
+    }
+    proc findWindow {windows id} {
+        foreach win $windows {
+            if {[dict get $win id] == $id} { return $win }
+        }
+        return {}
+    }
+
+    # Quad (in the same space as screenQuad) covering window win, where
+    # screenQuad is where the whole screen (screenW x screenH points)
+    # is drawn.
+    proc windowQuad {screenQuad screenW screenH win} {
+        set u0 [clamp [expr {double([dict get $win x]) / $screenW}] 0.0 1.0]
+        set v0 [clamp [expr {double([dict get $win y]) / $screenH}] 0.0 1.0]
+        set u1 [clamp [expr {double([dict get $win x] + [dict get $win w]) / $screenW}] 0.0 1.0]
+        set v1 [clamp [expr {double([dict get $win y] + [dict get $win h]) / $screenH}] 0.0 1.0]
+        subQuad $screenQuad $u0 $v0 $u1 $v1
+    }
+
+    # Points along an arc (for the dwell progress ring), in px.
+    proc arcPoints {center radius fraction {segments 32}} {
+        lassign $center cx cy
+        set pi 3.14159265358979
+        set n [expr {int(ceil($segments * $fraction)) + 1}]
+        if {$n < 2} { set n 2 }
+        set pts [list]
+        for {set i 0} {$i < $n} {incr i} {
+            set a [expr {-$pi/2 + 2*$pi*$fraction*$i/($n - 1)}]
+            lappend pts [list [expr {$cx + $radius*cos($a)}] [expr {$cy + $radius*sin($a)}]]
+        }
+        return $pts
+    }
+}]
+Claim the mac desktop geometry library is $macGeom

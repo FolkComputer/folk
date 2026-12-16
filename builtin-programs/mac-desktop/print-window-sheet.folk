@@ -1,0 +1,135 @@
+# Printing a cuttable window sheet: one page with an AprilTag in its
+# top-left corner and another in its bottom-right corner, and a dashed
+# line across the middle that says "cut here".
+#
+# Each tag is its own program:
+#
+#   A: Claim $this is the top-left handle of window sheet A
+#   B: Claim $this is the bottom-right handle of window sheet A
+#
+# and each tag's page geometry covers its half of the page, so that
+# uncut, the sheet spanned by the two handles is exactly the page.
+#
+# Trigger with:
+#
+#   Notify: print a mac window sheet
+
+When the print library is /printLib/ &\
+     the program save directory is /saveDir/ &\
+     the paper formats are /formats/ {
+
+    fn allocateProgramId {} {
+        set idResults [Query! the next program id is /id/]
+        set id [expr {[llength $idResults] ? [dict get [lindex $idResults 0] id] : 0}]
+        while {[file exists "$saveDir/$id.folk"]} { incr id }
+        return $id
+    }
+
+    Subscribe: print a mac window sheet {
+        set formatName [QueryOne! paper format /./ is the default paper format \
+                            -default letter]
+        set fmt [dict get $formats $formatName]
+        lassign [dict get $fmt pageSize] W H
+        set tagInn [dict get $fmt tagInnerSideLength]
+
+        set calibScale 1.0
+        set calibTx 0; set calibTy 0
+        set r [Query! the calibrated print scale is /scale/]
+        if {[llength $r] > 0} {
+            set calibScale [dict get [lindex $r 0] scale]
+            set tagInn [expr {$tagInn / $calibScale}]
+        }
+        set r [Query! the calibrated print translation is /translation/]
+        if {[llength $r] > 0} {
+            lassign [dict get [lindex $r 0] translation] calibTx calibTy
+        }
+
+        set tagOut [expr {$tagInn * 10.0 / 6}]
+        set border [expr {($tagOut - $tagInn) / 2.0}]
+        # Keep everything well inside what printers can print.
+        set m 40.0
+
+        # Program ids for the two halves.
+        set a [allocateProgramId]
+        set codeA "# Window sheet $a, top-left half. Cut along the dashed line and\n# move the two halves apart to resize the window in this sheet.\nClaim \$this is the top-left handle of window sheet $a\n"
+        set fp [open "$saveDir/$a.folk" w]; puts -nonewline $fp $codeA; close $fp
+        set b [allocateProgramId]
+        set codeB "# Window sheet $a, bottom-right half.\nClaim \$this is the bottom-right handle of window sheet $a\n"
+        set fp [open "$saveDir/$b.folk" w]; puts -nonewline $fp $codeB; close $fp
+        Hold! -save -on builtin-programs/print.folk -key next-id \
+            the next program id is [expr {$b + 1}]
+
+        # Geometry (mm): distances from each tag's inner square to the
+        # edges of the region it represents (its half of the page).
+        set ptmm [expr {25.4 / 72.0}]
+        fn writeMeta {id left right top bottom} {
+            set geom [format {tagSize %.4gmm left %.4gmm right %.4gmm top %.4gmm bottom %.4gmm} \
+                          [expr {$tagInn * $ptmm}] \
+                          [expr {$left * $ptmm}] [expr {$right * $ptmm}] \
+                          [expr {$top * $ptmm}] [expr {$bottom * $ptmm}]]
+            set fp [open "$saveDir/$id.meta.folk" w]
+            puts $fp "Claim tag \$this has geometry \{$geom\}"
+            close $fp
+        }
+        set inset [expr {$m + $border}]
+        # A: top-left tag, region = top half of the page.
+        writeMeta $a $inset [expr {$W - $inset - $tagInn}] \
+            $inset [expr {$H/2.0 - $inset - $tagInn}]
+        # B: bottom-right tag, region = bottom half of the page.
+        writeMeta $b [expr {$W - $inset - $tagInn}] $inset \
+            [expr {$H/2.0 - $inset - $tagInn}] $inset
+
+        set psA [$printLib tagPsForId $a]
+        set psB [$printLib tagPsForId $b]
+        set date [clock format [clock seconds] -format "%a, %d %b %Y"]
+        set ps [subst {%!PS
+<< /PageSize \[$W $H\] >> setpagedevice
+\[$calibScale 0 0 $calibScale $calibTx $calibTy\] concat
+
+% Top-left handle tag.
+gsave
+$m [expr {$H - $m - $tagOut}] translate
+$tagOut $tagOut scale
+$psA
+grestore
+
+% Bottom-right handle tag.
+gsave
+[expr {$W - $m - $tagOut}] $m translate
+$tagOut $tagOut scale
+$psB
+grestore
+
+% Corner brackets around the sheet.
+0.6 setgray 1.5 setlinewidth
+newpath 12 [expr {$H - 40}] moveto 12 [expr {$H - 12}] lineto 40 [expr {$H - 12}] lineto stroke
+newpath [expr {$W - 40}] 12 moveto [expr {$W - 12}] 12 lineto [expr {$W - 12}] 40 lineto stroke
+
+% Cut line.
+0 setgray 1 setlinewidth
+\[8 5\] 0 setdash
+newpath 0 [expr {$H/2.0}] moveto $W [expr {$H/2.0}] lineto stroke
+\[\] 0 setdash
+
+/Helvetica findfont 9 scalefont setfont
+newpath 20 [expr {$H/2.0 + 6}] moveto (cut here -- then move the two halves apart to resize the window) show
+
+/Helvetica findfont 18 scalefont setfont
+0.5 setgray
+newpath [expr {$W/2.0 - 70}] [expr {$H*0.70}] moveto (window sheet $a) show
+/Helvetica findfont 10 scalefont setfont
+newpath [expr {$W/2.0 - 140}] [expr {$H*0.70 - 18}] moveto (Point the window picker at a Mac window and hold still.) show
+
+/Helvetica-Narrow findfont 7 scalefont setfont
+0 setgray
+newpath $m [expr {$H - $m - $tagOut - 12}] moveto ($a: top-left of window sheet $a ($date)) show
+newpath [expr {$W - $m - $tagOut}] [expr {$m + $tagOut + 5}] moveto ($b: bottom-right of window sheet $a) show
+
+showpage
+}]
+        set fp [open "$saveDir/$a.ps" w]; puts $fp $ps; close $fp
+        exec ps2pdf -dPDFSETTINGS=/prepress $saveDir/$a.ps $saveDir/$a.pdf
+        puts "mac-desktop: printing window sheet $a (handles $a and $b)"
+        Notify: print pdf $saveDir/$a.pdf
+    }
+}

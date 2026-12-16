@@ -1,0 +1,206 @@
+# End-to-end test of builtin-programs/mac-desktop/ without a GPU or
+# camera: a fake display + projection, virtual pages, and the mock Mac
+# server (tools/mac-desktop-server/mock_server.py) on port 4274.
+#
+#   python3 tools/mac-desktop-server/mock_server.py &
+#   make test/mac-desktop
+#
+# Checks: desktop stream, window list, picker hit-testing, dwell ->
+# shlorp into the empty sheet, sheet contents, and per-window stream.
+
+if {[catch {exec curl -s -f -m 2 http://localhost:4274/info}]} {
+    puts stderr "mac-desktop test: mock server not running; start tools/mac-desktop-server/mock_server.py"
+    Exit! 1
+}
+
+Assert! when /_this/ has program code /programCode/ {
+    SayWithSource $_this 1 0 {} {} \
+        when $programCode with environment [list [list this $_this]]
+} with environment {}
+
+foreach programFilename {
+    builtin-programs/collect.folk
+    builtin-programs/quad-lib.folk
+    builtin-programs/image/image-lib.folk
+    builtin-programs/image/jpeg-lib.folk
+    builtin-programs/mac-desktop/geom.folk
+    builtin-programs/mac-desktop/stream.folk
+    builtin-programs/mac-desktop/display-quads.folk
+    builtin-programs/mac-desktop/desktop-page.folk
+    builtin-programs/mac-desktop/window-picker.folk
+    builtin-programs/mac-desktop/window-sheet.folk
+    builtin-programs/mac-desktop/shlorp.folk
+} {
+    set fp [open $programFilename r]; set code [read $fp]; close $fp
+    Assert! $programFilename has program code $code
+}
+
+# Fake display: 1000x800 px; display-space 3D points at z=1 project to
+# px = 1000*x + 500, py = 1000*y + 400.
+Assert! display D has width 1000 height 800
+Assert! display D has intrinsics {width 1000 height 800 fx 1000 fy 1000 cx 500 cy 400 s 0 k1 0 k2 0 p1 0 p2 0}
+set poseLib [library create fakePoseLib {
+    proc project {intr w h v} {
+        lassign $v x y z
+        list [expr {[dict get $intr fx]*$x/$z + [dict get $intr cx]}] \
+             [expr {[dict get $intr fy]*$y/$z + [dict get $intr cy]}]
+    }
+}]
+Assert! the pose library is $poseLib
+Assert! the quad changer is [list apply {{q space} { return $q }}]
+
+proc pxQuad {x0 y0 x1 y1} {
+    lmap p [list [list $x0 $y0] [list $x1 $y0] [list $x1 $y1] [list $x0 $y1]] {
+        lassign $p x y
+        list [expr {($x - 500)/1000.0}] [expr {($y - 400)/1000.0}] 1.0
+    }
+}
+
+# Virtual pages. Screen point (300, 300) of the 1512x982 mock screen is
+# only inside the Safari window (id 101); the desktop page is drawn at
+# (100,100)-(612,433) so that point lands at about (201.6, 201.7) px.
+Assert! someone claims D1 is a mac desktop
+Assert! someone claims D1 has quad [list "display D" [pxQuad 100 100 612 433]]
+Assert! someone claims S1 is a window sheet
+Assert! someone claims S1 has quad [list "display D" [pxQuad 700 450 950 700]]
+
+proc waitFor {what pattern {timeout 15}} {
+    set deadline [expr {[clock milliseconds] + $timeout*1000}]
+    while {[clock milliseconds] < $deadline} {
+        set results [Query! {*}$pattern]
+        if {[llength $results] > 0} {
+            puts "mac-desktop test: ok: $what"
+            return $results
+        }
+        tick
+        sleep 0.03
+    }
+    puts stderr "mac-desktop test: TIMED OUT waiting for $what ($pattern)"
+    puts stderr "  dwell: [Query! window picker /p/ dwell /state/]"
+    puts stderr "  sheet hits: [Query! window picker /p/ points at window sheet /s/ on display /d/]"
+    puts stderr "  shlorps: [Query! window sheet /s/ is shlorping /info/]"
+    puts stderr "  contents: [Query! window sheet /s/ contains mac window /win/]"
+    Exit! 1
+}
+
+# (sysmon.c provides `the clock time is /t/`.)
+proc tick {} {}
+
+waitFor "desktop frame" {the mac desktop has frame /im/}
+waitFor "window list" {the mac desktop has screen /screen/ windows /windows/}
+waitFor "desktop page placement" {mac desktop page D1 shows the screen at /q/ on display D}
+waitFor "desktop drawn" {/someone/ wishes to draw a warped image onto D with /...opts/}
+
+# Only now put the picker down (the C libraries take a while to compile
+# on the first run, and we want to watch the whole dwell).
+# Picker: 60x100, its top-center at (201.6, 271.7) so the whisker (70 px)
+# ends at the Safari window.
+Assert! someone claims P1 is a window picker
+Assert! someone claims P1 has quad [list "display D" [pxQuad 171.6 271.7 231.6 371.7]]
+set hits [waitFor "picker over Safari" {window picker P1 points at mac window /win/ at /q/ on display D}]
+assert {[dict get [lindex $hits 0] win id] == 101}
+waitFor "sheet" {window sheet S1 has quad /q/ on display D with size /size/}
+waitFor "dwell started" {window picker P1 dwell /state/}
+waitFor "highlight sent" {the mac highlight is 101}
+
+set contents [waitFor "shlorped into sheet" {window sheet S1 contains mac window /win/}]
+assert {[dict get [lindex $contents 0] win id] == 101}
+waitFor "shlorp animation running" {window sheet S1 is shlorping /info/}
+waitFor "window stream" {mac window 101 has frame /im/}
+
+# The animation finishes and the sheet shows the window live.
+set deadline [expr {[clock milliseconds] + 5000}]
+while {[llength [Query! window sheet S1 is shlorping /info/]] > 0} {
+    if {[clock milliseconds] > $deadline} {
+        puts stderr "mac-desktop test: shlorp never finished"; Exit! 1
+    }
+    tick; sleep 0.03
+}
+puts "mac-desktop test: ok: shlorp finished"
+# Exactly one pickup per dwell: the picker must not also be carrying it.
+sleep 0.5
+if {[llength [Query! window picker P1 is carrying /info/]] != 0} {
+    puts stderr "mac-desktop test: double fire: picker is also carrying [Query! window picker P1 is carrying /info/]"
+    Exit! 1
+}
+
+# Move the picker away; the highlight goes away.
+Retract! someone claims P1 has quad /any/
+Assert! someone claims P1 has quad [list "display D" [pxQuad 800 100 860 200]]
+waitFor "highlight cleared" {the mac highlight is none}
+
+# A cut sheet: two halves, spanning (100,500)-(400,700) px.
+Assert! someone claims H1 is the top-left handle of window sheet CUT
+Assert! someone claims H1 has quad [list "display D" [pxQuad 100 500 200 560]]
+Assert! someone claims H2 is the bottom-right handle of window sheet CUT
+Assert! someone claims H2 has quad [list "display D" [pxQuad 300 650 400 700]]
+set r [waitFor "cut sheet spanned" {window sheet CUT has quad /q/ on display D with size /size/}]
+lassign [dict get [lindex $r 0] size] w h
+assert {abs($w - 0.3) < 1e-6 && abs($h - 0.2) < 1e-6}
+lassign [lindex [dict get [lindex $r 0] q] 2] bx by
+assert {abs($bx - 400) < 1e-6 && abs($by - 700) < 1e-6}
+
+# Point at Safari again; the plain sheet is full but the cut sheet is
+# empty, so Safari... is already in S1. Point at Notes (id 103) instead:
+# screen (1200, 300) -> px (100 + 1200/1512*512, 100 + 300/982*333).
+proc pointAt {sx sy} {
+    set px [expr {100 + $sx/1512.0*512}]
+    set py [expr {100 + $sy/982.0*333}]
+    Retract! someone claims P1 has quad /any/
+    Assert! someone claims P1 has quad [list "display D" \
+        [pxQuad [expr {$px - 30}] [expr {$py + 70}] [expr {$px + 30}] [expr {$py + 170}]]]
+}
+pointAt 1200 300
+waitFor "picker over Notes" {window picker P1 points at mac window /win/ at /q/ on display D}
+set contents [waitFor "Notes shlorped into the cut sheet" {window sheet CUT contains mac window /win/}]
+assert {[dict get [lindex $contents 0] win id] == 103}
+
+# Now both sheets are full: picking up Terminal (id 102) at screen
+# (900, 650) makes the picker carry it.
+pointAt 900 650
+waitFor "picker over Terminal" {window picker P1 points at mac window /win/ at /q/ on display D}
+set carry [waitFor "carrying Terminal" {window picker P1 is carrying /info/}]
+assert {[dict get [lindex $carry 0] info win id] == 102}
+
+# Carry it onto the plain sheet S1 (replacing Safari): tip at (825, 575).
+Retract! someone claims P1 has quad /any/
+Assert! someone claims P1 has quad [list "display D" [pxQuad 795 645 855 745]]
+set deadline [expr {[clock milliseconds] + 5000}]
+while {1} {
+    set c [Query! window sheet S1 contains mac window /win/]
+    if {[llength $c] && [dict get [lindex $c 0] win id] == 102} { break }
+    if {[clock milliseconds] > $deadline} { puts stderr "mac-desktop test: drop failed"; Exit! 1 }
+    tick; sleep 0.03
+}
+puts "mac-desktop test: ok: dropped Terminal into S1"
+assert {[llength [Query! window picker P1 is carrying /info/]] == 0}
+
+# Hold still on S1 to pick Terminal back up out of it.
+set carry [waitFor "picked back up from sheet" {window picker P1 is carrying /info/}]
+assert {[dict get [lindex $carry 0] info win id] == 102}
+sleep 1
+assert {[llength [Query! window sheet S1 contains mac window /win/]] == 0}
+assert {[llength [Query! window picker P1 is carrying /info/]] == 1}
+puts "mac-desktop test: ok: still carrying while over the sheet it came from"
+
+# Leave the sheet and come back: now it drops back in.
+Retract! someone claims P1 has quad /any/
+Assert! someone claims P1 has quad [list "display D" [pxQuad 900 100 960 200]]
+sleep 0.5
+Retract! someone claims P1 has quad /any/
+Assert! someone claims P1 has quad [list "display D" [pxQuad 795 645 855 745]]
+set contents [waitFor "dropped back into S1" {window sheet S1 contains mac window /win/}]
+assert {[dict get [lindex $contents 0] win id] == 102}
+
+# Opt-in: resizing the real Mac window to match the cut sheet's paper.
+Assert! someone claims window sheet CUT resizes its mac window
+set r [waitFor "resize requested" {window sheet CUT requested mac window size /req/}]
+assert {[dict get [lindex $r 0] req size] eq {1200 800}}
+
+set errors [Query! /p/ has error /e/ with info /info/]
+if {[llength $errors] > 0} {
+    foreach err $errors { puts stderr "mac-desktop test: error in [dict get $err p]: [dict get $err e]" }
+    Exit! 1
+}
+puts "mac-desktop test: all passed"
+Exit! 0

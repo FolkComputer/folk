@@ -1,0 +1,156 @@
+# Streams the desktop, window list, and individual windows of a Mac
+# into Folk, from the Mac desktop server in tools/mac-desktop-server/.
+#
+# Nothing here runs until some program wishes for a stream, so this
+# costs nothing on tables that never use it.
+#
+# Configure where the Mac is (in any program, or from the
+# /mac-desktop web page):
+#
+#     Claim the mac desktop server is "http://my-mac.local:4274"
+#
+# Otherwise we use $FOLK_MAC_DESKTOP_URL, or http://localhost:4274
+# (which is right if Folk itself is running on the Mac).
+#
+# Statements this program provides:
+#
+#   the mac desktop server url is /url/
+#   the mac desktop has frame /im/                     (Image, whole main display)
+#   the mac desktop has screen /screen/ windows /windows/
+#   the mac desktop screen is /screen/                 ({width W height H}, in points)
+#   the mac desktop status is /status/                 (ok, or {error message})
+#   mac window /id/ has frame /im/                     (Image, one window)
+#   mac window /id/ is gone                            (window was closed)
+#
+# Wishes it answers:
+#
+#   Wish the mac desktop is streamed
+#   Wish the mac window list is polled
+#   Wish mac window $id is streamed
+
+When the collected results for {/someone/ claims the mac desktop server is /url/} are /results/ {
+    if {[llength $results] > 0} {
+        set url [dict get [lindex $results 0] url]
+    } elseif {[info exists ::env(FOLK_MAC_DESKTOP_URL)]} {
+        set url $::env(FOLK_MAC_DESKTOP_URL)
+    } else {
+        set url "http://localhost:4274"
+    }
+    if {![string match "http*://*" $url]} { set url "http://$url" }
+    Claim the mac desktop server url is [string trimright $url /]
+}
+
+# Sends a fire-and-forget command (like /highlight?id=123) to the
+# Mac. Used by the picker and the shlorp controller.
+fn macDesktopCommand {url path} {
+    exec curl -s -m 2 -o /dev/null "$url$path" &
+}
+Claim the mac desktop command sender is [fn macDesktopCommand]
+
+When the jpeg library is /jpegLib/ &\
+     the image library is /imageLib/ &\
+     the mac desktop server url is /url/ &\
+     the collected results for {/someone/ wishes the mac desktop is streamed} are /wishers/ {
+    if {[llength $wishers] == 0} { return }
+
+    Supervise {
+        set path "/tmp/folk-mac-desktop-[pid]-desktop.jpg"
+        set lastStatus {}
+        while true {
+            set t0 [clock milliseconds]
+            set status ok
+            if {[catch {exec curl -s -m 3 -o $path -w "%{http_code}" "$url/desktop.jpg?w=1280"} code] ||
+                $code ne "200"} {
+                set status [list error "Can't reach the Mac desktop server at $url"]
+            } else {
+                set im [$jpegLib loadJpeg $path]
+                Hold! -key desktop-frame \
+                    Claim the mac desktop has frame $im \
+                    -destructor [list $imageLib imageFree $im]
+            }
+            if {$status ne $lastStatus} {
+                Hold! -key desktop-status Claim the mac desktop status is $status
+                set lastStatus $status
+            }
+            if {$status ne "ok"} { sleep 1; continue }
+
+            # Cap at ~12 fps.
+            set elapsed [expr {[clock milliseconds] - $t0}]
+            if {$elapsed < 80} { sleep [expr {(80 - $elapsed) / 1000.0}] }
+        }
+    }
+}
+
+When the mac desktop server url is /url/ &\
+     the collected results for {/someone/ wishes the mac window list is polled} are /wishers/ {
+    if {[llength $wishers] == 0} { return }
+
+    Supervise {
+        set last {}
+        while true {
+            if {![catch {exec curl -s -f -m 2 "$url/windows"} body] &&
+                [dict exists $body screen] && [dict exists $body windows]} {
+                # Only re-claim when something moved, so we don't
+                # churn everything downstream 5 times a second.
+                if {$body ne $last} {
+                    if {$last eq {} || [dict get $body screen] ne [dict get $last screen]} {
+                        Hold! -key screen \
+                            Claim the mac desktop screen is [dict get $body screen]
+                    }
+                    Hold! -key window-list \
+                        Claim the mac desktop has screen [dict get $body screen] \
+                            windows [dict get $body windows]
+                    set last $body
+                }
+                sleep 0.2
+            } else {
+                sleep 1
+            }
+        }
+    }
+}
+
+# Dedupe: several things (a sheet, the shlorp animation, a picker
+# carrying a window) may want the same window streamed.
+When the collected results for {/someone/ wishes mac window /id/ is streamed} are /results/ {
+    foreach id [lsort -unique [lmap r $results { dict get $r id }]] {
+        Claim mac window $id should be streamed
+    }
+}
+
+When the jpeg library is /jpegLib/ &\
+     the image library is /imageLib/ &\
+     the mac desktop server url is /url/ &\
+     mac window /id/ should be streamed {
+    Supervise {
+        set path "/tmp/folk-mac-desktop-[pid]-window-$id.jpg"
+        set gone false
+        while true {
+            set t0 [clock milliseconds]
+            if {[catch {exec curl -s -m 3 -o $path -w "%{http_code}" "$url/window/$id.jpg?w=1024"} code]} {
+                sleep 1; continue
+            }
+            if {$code eq "404"} {
+                if {!$gone} {
+                    Hold! -key [list window-gone $id] Claim mac window $id is gone
+                    set gone true
+                }
+                sleep 1; continue
+            }
+            if {$code ne "200"} { sleep 1; continue }
+            if {$gone} {
+                Hold! -key [list window-gone $id] {}
+                set gone false
+            }
+
+            set im [$jpegLib loadJpeg $path]
+            Hold! -key [list window-frame $id] \
+                Claim mac window $id has frame $im \
+                -destructor [list $imageLib imageFree $im]
+
+            # Cap at ~10 fps per window.
+            set elapsed [expr {[clock milliseconds] - $t0}]
+            if {$elapsed < 100} { sleep [expr {(100 - $elapsed) / 1000.0}] }
+        }
+    }
+}

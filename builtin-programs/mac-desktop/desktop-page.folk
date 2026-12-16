@@ -1,0 +1,58 @@
+# A page that shows a live stream of the Mac's desktop.
+#
+# Print a page with this code (or use the /mac-desktop web page):
+#
+#     Claim $this is a mac desktop
+#
+# Tape/print it on the back of another page: flip that page over and
+# you get the Mac desktop on the table.
+#
+# Claims, for the window picker:
+#   mac desktop page /p/ shows the screen at /quad/ on display /disp/
+#   (quad = where the screen image is drawn, in display pixels)
+
+When /p/ is a mac desktop {
+    Wish $p has mac display quad
+    Wish -keep 500ms the mac desktop is streamed
+    Wish -keep 500ms the mac window list is polled
+}
+
+When the mac desktop geometry library is /geom/ &\
+     /p/ is a mac desktop &\
+     /p/ has mac display quad /pts/ on display /disp/ with vertices /verts/ {
+    lassign [$geom size $verts] physW physH
+    if {$physH <= 0} { return }
+    set physAspect [expr {$physW / $physH}]
+
+    Wish to draw a line onto $disp with \
+        points [$geom closedPolyline $pts] width 2 color {0.4 0.4 0.4 1} layer 1
+
+    lassign [$geom size $pts] pxW pxH
+    set labelScale [::math::max 10.0 [expr {$pxH * 0.05}]]
+    set radians [$geom textRadians $pts]
+    Wish to draw text onto $disp with position [$geom aboveTop $pts $labelScale] \
+        text "Mac desktop" scale $labelScale radians $radians \
+        color {1 0.55 0.1 1} layer 2
+
+    # Where the screen goes on the page depends only on the screen's
+    # shape (not on each video frame), so this claim stays put while
+    # the page does.
+    When the mac desktop screen is /screen/ {
+        set sw [dict get $screen width]; set sh [dict get $screen height]
+        if {$sw <= 0 || $sh <= 0} { return }
+        set screenQuad [$geom fitAspect $pts [expr {double($sw) / $sh}] $physAspect]
+        Claim mac desktop page $p shows the screen at $screenQuad on display $disp
+        When -atomically the mac desktop has frame /im/ {
+            Wish to draw a warped image onto $disp with image $im \
+                corners $screenQuad layer 1
+        }
+    }
+
+    When the mac desktop status is /status/ {
+        if {[lindex $status 0] ne "error"} { return }
+        Wish to draw text onto $disp with position [$geom centroid $pts] \
+            text "[lindex $status 1]\nRun tools/mac-desktop-server on the Mac." \
+            scale [::math::max 10.0 [expr {$pxH * 0.04}]] radians $radians \
+            color {1 0.3 0.2 1} layer 3
+    }
+}

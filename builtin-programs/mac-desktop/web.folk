@@ -1,0 +1,200 @@
+# http://<folk>:4273/mac-desktop
+#
+# - set where the Mac desktop server is,
+# - print the pieces (desktop page, window picker, cuttable sheet),
+# - or try the whole thing with virtual pages you drag around in the
+#   browser (they get projected like real pages, so this works on a
+#   laptop running Folk with no camera, or on a table before printing).
+
+Wish the web server handles route "/mac-desktop" with nav "<button>Mac desktop</button>" handler {
+    html {
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mac desktop</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; overflow: hidden; }
+  #panel { position: absolute; top: 0; left: 0; z-index: 10; background: #fff8f0;
+           border-right: 2px solid #f80; border-bottom: 2px solid #f80; padding: 10px 14px; max-width: 360px; }
+  #panel h1 { font-size: 16px; margin: 0 0 6px 0; color: #e60; }
+  #panel h2 { font-size: 13px; margin: 10px 0 4px 0; }
+  #panel button { margin: 2px 0; }
+  #panel input { width: 220px; }
+  #status { font-size: 12px; }
+  .hint { font-size: 11px; color: #666; }
+  .piece { position: absolute; cursor: move; user-select: none; box-sizing: border-box;
+           border: 2px solid #f80; background: rgba(255, 136, 0, 0.08); font-size: 12px;
+           display: flex; align-items: center; justify-content: center; text-align: center;
+           transform-origin: center center; }
+  .piece .close { position: absolute; top: 2px; right: 4px; cursor: pointer; color: #a40; }
+  .piece.picker::before { content: ""; position: absolute; left: 50%; bottom: 100%; width: 3px;
+           height: 70%; background: #f80; transform: translateX(-50%); }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>Mac desktop &rarr; Folk</h1>
+  <div id="status">connecting&hellip;</div>
+  <div id="conn"></div>
+
+  <h2>Mac desktop server</h2>
+  <input id="serverUrl" placeholder="http://my-mac.local:4274">
+  <button onclick="saveServer()">Use</button>
+  <div class="hint">Run <code>tools/mac-desktop-server/run.sh</code> on the Mac.</div>
+
+  <h2>Print</h2>
+  <button onclick="printCode('Claim $this is a mac desktop')">Mac desktop page</button>
+  <button onclick="printCode('Claim $this is a window picker')">Window picker</button><br>
+  <button onclick="printSheet()">Cuttable window sheet (2 handles)</button>
+  <button onclick="printCode('Claim $this is a window sheet')">Plain window sheet</button>
+
+  <h2>Try it virtually</h2>
+  <button onclick="addPiece('desktop')">+ desktop page</button>
+  <button onclick="addPiece('picker')">+ picker</button><br>
+  <button onclick="addPiece('sheet')">+ cut sheet (2 halves)</button>
+  <button onclick="addPiece('plain')">+ plain sheet</button>
+  <div class="hint">Drag pieces around; scroll over one to rotate it.
+    Point the picker's whisker at a window and hold still.
+    Drag the sheet halves apart to resize.</div>
+</div>
+
+<script src="/lib/folk.js"></script>
+<script>
+const ws = new FolkWS(document.getElementById('status'));
+const connEl = document.getElementById('conn');
+
+ws.watchCollected(tcl`the mac desktop server url is /url/`, results => {
+  const url = results.length ? results[0].url : '';
+  const input = document.getElementById('serverUrl');
+  if (document.activeElement !== input) input.value = url;
+});
+ws.watchCollected(tcl`the mac desktop status is /status/`, results => {
+  if (!results.length) { connEl.innerText = 'Mac: (not streaming; nothing wants the desktop yet)'; return; }
+  const status = loadList(results[0].status);
+  connEl.innerText = status[0] === 'ok' ? 'Mac: streaming \u2713' : ('Mac: ' + status[1]);
+});
+
+function saveServer() {
+  const url = document.getElementById('serverUrl').value.trim();
+  if (url) {
+    ws.hold('server-url', tcl`Claim the mac desktop server is ${url}`, 'mac-desktop-web', true);
+  } else {
+    ws.hold('server-url', '', 'mac-desktop-web', true);
+  }
+}
+function printCode(code) {
+  ws.send(tcl`Notify: print code ${code}`);
+}
+function printSheet() {
+  ws.send(tcl`Notify: print a mac window sheet`);
+}
+
+// Virtual pieces.
+let pieceCount = 0;
+const pageId = Math.random().toString(36).slice(2, 8);
+
+function addPiece(kind) {
+  if (kind === 'sheet') {
+    const sheet = `virtual-sheet-${pageId}-${pieceCount++}`;
+    makeBox(`${sheet}-tl`, 'top-left half', 200, 130, 600, 380, 'sheet',
+            tcl`Claim ${sheet + '-tl'} is the top-left handle of window sheet ${sheet}`);
+    makeBox(`${sheet}-br`, 'bottom-right half', 200, 130, 600, 510, 'sheet',
+            tcl`Claim ${sheet + '-br'} is the bottom-right handle of window sheet ${sheet}`);
+    return;
+  }
+  const id = `virtual-${kind}-${pageId}-${pieceCount++}`;
+  if (kind === 'desktop') {
+    makeBox(id, 'Mac desktop', 480, 300, 380, 40, 'desktop', tcl`Claim ${id} is a mac desktop`);
+  } else if (kind === 'picker') {
+    makeBox(id, 'window picker', 100, 150, 420, 440, 'picker', tcl`Claim ${id} is a window picker`);
+  } else if (kind === 'plain') {
+    makeBox(id, 'window sheet', 240, 170, 700, 470, 'sheet', tcl`Claim ${id} is a window sheet`);
+  }
+}
+
+function makeBox(id, label, w, h, left, top, cls, roleClaim) {
+  // Keep new pieces on screen in small windows.
+  left = Math.max(0, Math.min(left, window.innerWidth - w - 10));
+  top = Math.max(0, Math.min(top, window.innerHeight - h - 10));
+  const el = document.createElement('div');
+  el.className = 'piece ' + cls;
+  el.style.width = w + 'px'; el.style.height = h + 'px';
+  el.style.left = left + 'px'; el.style.top = top + 'px';
+  el.innerText = label;
+  const close = document.createElement('span');
+  close.className = 'close'; close.innerText = '\u00d7';
+  el.appendChild(close);
+  document.body.appendChild(el);
+
+  let angle = 0;
+  ws.send(tcl`On unmatch {
+    Hold! -on mac-desktop-web-pieces -key ${id + ' role'} {}
+    Hold! -on mac-desktop-web-pieces -key ${id + ' quad'} {}
+  }`);
+  ws.hold(id + ' role', roleClaim, 'mac-desktop-web-pieces');
+
+  function update() {
+    // The 4 corners of the (rotated) box, normalized to the window.
+    const cx = el.offsetLeft + el.offsetWidth / 2, cy = el.offsetTop + el.offsetHeight / 2;
+    const hw = el.offsetWidth / 2, hh = el.offsetHeight / 2;
+    const a = angle * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+    const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]].map(([x, y]) =>
+      [(cx + x * c - y * s) / window.innerWidth, (cy + x * s + y * c) / window.innerHeight]);
+    const cornersTcl = corners.map(p => `{${p[0]} ${p[1]}}`).join(' ');
+    ws.hold(id + ' quad', `
+      Require! the quad library is /quadLib/
+      Require! display /disp/ has width /dw/ height /dh/
+      Require! display $disp has intrinsics /intr/
+      set depth 1.5
+      set sx [expr {[dict get $intr width] / double($dw)}]
+      set sy [expr {[dict get $intr height] / double($dh)}]
+      set verts [lmap p {${cornersTcl}} {
+        lassign $p nx ny
+        set px [expr {$nx * $dw * $sx}]
+        set py [expr {$ny * $dh * $sy}]
+        set x3 [expr {($px - [dict get $intr cx]) * $depth / [dict get $intr fx]}]
+        set y3 [expr {($py - [dict get $intr cy]) * $depth / [dict get $intr fy]}]
+        list $x3 $y3 $depth
+      }]
+      Claim ${dump(id)} has quad [$quadLib create "display $disp" $verts]
+    `, 'mac-desktop-web-pieces');
+  }
+
+  let lastX = 0, lastY = 0;
+  function onMove(e) {
+    el.style.left = (el.offsetLeft + e.clientX - lastX) + 'px';
+    el.style.top = (el.offsetTop + e.clientY - lastY) + 'px';
+    lastX = e.clientX; lastY = e.clientY;
+    update();
+  }
+  function onUp() {
+    document.removeEventListener('pointermove', onMove);
+    document.removeEventListener('pointerup', onUp);
+  }
+  el.addEventListener('pointerdown', e => {
+    if (e.target === close) return;
+    lastX = e.clientX; lastY = e.clientY;
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+  });
+  el.addEventListener('wheel', e => {
+    e.preventDefault();
+    angle = (angle + (e.deltaY > 0 ? 5 : -5)) % 360;
+    el.style.transform = `rotate(${angle}deg)`;
+    update();
+  }, { passive: false });
+  close.addEventListener('click', () => {
+    ws.hold(id + ' role', '', 'mac-desktop-web-pieces');
+    ws.hold(id + ' quad', '', 'mac-desktop-web-pieces');
+    el.remove();
+  });
+  window.addEventListener('resize', update);
+  update();
+}
+</script>
+</body>
+</html>
+    }
+}

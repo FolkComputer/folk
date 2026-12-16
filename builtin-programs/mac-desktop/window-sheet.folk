@@ -1,0 +1,136 @@
+# Window sheets: blank pieces of paper that a Mac window can be
+# shlorped into. Once a window is in a sheet, the sheet shows that
+# window live.
+#
+# Two kinds:
+#
+# 1. A plain sheet (any page):
+#
+#        Claim $this is a window sheet
+#
+# 2. A cuttable sheet (print one from the /mac-desktop web page). It
+#    has a tag in its top-left corner and another in its bottom-right
+#    corner, each its own program:
+#
+#        Claim $this is the top-left handle of window sheet S
+#        Claim $this is the bottom-right handle of window sheet S
+#
+#    Uncut, the sheet is the whole page. Cut the paper in half along
+#    the dashed line and now you have 2 handles: the sheet is
+#    whatever rectangle is spanned from the top-left handle's corner
+#    to the bottom-right handle's corner, so you resize the window
+#    by moving the halves around.
+#
+# Optional, if you also want the real Mac window resized to match the
+# paper's shape when you resize the paper (needs Accessibility
+# permission for the Mac server):
+#
+#        Claim window sheet S resizes its mac window
+#
+# Claims:
+#   window sheet /s/ has quad /quad/ on display /disp/ with size {/w/ /h/}
+#       (quad in display pixels; size in meters)
+# State (held by shlorp.folk):
+#   window sheet /s/ contains mac window /win/
+
+set sheetColor {1 0.55 0.1 1}
+
+When /s/ is a window sheet {
+    Wish $s has mac display quad
+}
+When the mac desktop geometry library is /geom/ &\
+     /s/ is a window sheet &\
+     /s/ has mac display quad /pts/ on display /disp/ with vertices /verts/ {
+    Claim window sheet $s has quad $pts on display $disp with size [$geom size $verts]
+}
+
+When /a/ is the top-left handle of window sheet /s/ {
+    Wish $a has mac display quad
+}
+When /b/ is the bottom-right handle of window sheet /s/ {
+    Wish $b has mac display quad
+}
+When the mac desktop geometry library is /geom/ &\
+     /a/ is the top-left handle of window sheet /s/ &\
+     /b/ is the bottom-right handle of window sheet /s/ &\
+     /a/ has mac display quad /aPts/ on display /disp/ with vertices /aVerts/ &\
+     /b/ has mac display quad /bPts/ on display /disp/ with vertices /bVerts/ &\
+     display /disp/ has mac point projector /project/ {
+    lassign [$geom spanQuad $aVerts $bVerts] quad3d w h
+    if {$w < 0.03 || $h < 0.03} {
+        # The halves are crossed over (or on top of each other).
+        Wish to draw text onto $disp \
+            position [$geom lerpv [$geom centroid $aPts] [$geom centroid $bPts] 0.5] \
+            text "Move the bottom-right half\nbelow and right of the top-left half" \
+            scale 16 color {1 0.3 0.2 1} layer 3
+        return
+    }
+    Claim window sheet $s has quad [{*}$project $quad3d] on display $disp with size [list $w $h]
+}
+
+# One half of a cut sheet on its own: hint where the other half goes.
+When the mac desktop geometry library is /geom/ &\
+     /a/ is the top-left handle of window sheet /s/ &\
+     /a/ has mac display quad /aPts/ on display /disp/ with vertices /aVerts/ &\
+     /nobody/ claims /any/ is the bottom-right handle of window sheet /s/ {
+    Wish to draw text onto $disp with position [$geom centroid $aPts] \
+        text "window sheet $s\n(top-left half: put the other half down)" \
+        scale 14 radians [$geom textRadians $aPts] color $sheetColor layer 3
+}
+When the mac desktop geometry library is /geom/ &\
+     /b/ is the bottom-right handle of window sheet /s/ &\
+     /b/ has mac display quad /bPts/ on display /disp/ with vertices /bVerts/ &\
+     /nobody/ claims /any/ is the top-left handle of window sheet /s/ {
+    Wish to draw text onto $disp with position [$geom centroid $bPts] \
+        text "window sheet $s\n(bottom-right half: put the other half down)" \
+        scale 14 radians [$geom textRadians $bPts] color $sheetColor layer 3
+}
+
+# Drawing a sheet.
+When the mac desktop geometry library is /geom/ &\
+     window sheet /s/ has quad /quad/ on display /disp/ with size /size/ {
+    lassign $size physW physH
+    lassign [$geom size $quad] pxW pxH
+    set radians [$geom textRadians $quad]
+
+    When /nobody/ claims window sheet $s contains mac window /anyWin/ {
+        # Empty: dashed-looking outline and an invitation.
+        Wish to draw a line onto $disp with points [$geom closedPolyline $quad] \
+            width 3 color {0.6 0.6 0.6 1} layer 1
+        Wish to draw text onto $disp with position [$geom centroid $quad] \
+            text "blank window sheet\npoint the window picker at a Mac window\nand hold still" \
+            scale [::math::max 10.0 [::math::min 24.0 [expr {$pxH * 0.05}]]] \
+            radians $radians color {0.7 0.7 0.7 1} layer 1
+    }
+
+    When window sheet $s contains mac window /win/ &\
+         /nobody/ claims window sheet $s is shlorping /anyShlorp/ {
+        set id [dict get $win id]
+        Wish -keep 1000ms mac window $id is streamed
+
+        Wish to draw a line onto $disp with points [$geom closedPolyline $quad] \
+            width 2 color $sheetColor layer 1
+
+        When -atomically the image library is /imageLib/ &\
+             mac window $id has frame /im/ {
+            set iw [$imageLib Image_width $im]
+            set ih [$imageLib Image_height $im]
+            if {$iw == 0 || $ih == 0 || $physH <= 0} { return }
+            set fitted [$geom fitAspect $quad [expr {double($iw)/$ih}] \
+                            [expr {double($physW)/$physH}]]
+            Wish to draw a warped image onto $disp with image $im \
+                corners $fitted layer 1
+        }
+        When mac window $id is gone {
+            Wish to draw text onto $disp with position [$geom centroid $quad] \
+                text "[dict getdef $win app window] was closed on the Mac" \
+                scale 18 radians $radians color {1 0.3 0.2 1} layer 2
+        }
+
+        set label [dict getdef $win app ""]
+        if {[dict getdef $win title ""] ne ""} { append label " — [dict get $win title]" }
+        if {[string length $label] > 60} { set label "[string range $label 0 58]…" }
+        Wish to draw text onto $disp with position [$geom aboveTop $quad 14] \
+            text $label scale 14 radians $radians color $sheetColor layer 2
+    }
+}

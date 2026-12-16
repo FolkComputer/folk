@@ -1,0 +1,54 @@
+# Shared plumbing for the Mac desktop programs:
+#
+#   Wish $p has mac display quad
+#     -> Claim $p has mac display quad /pts/ on display /disp/ with vertices /verts/
+#        where pts are the quad's 4 corners in display pixels
+#        (topLeft topRight bottomRight bottomLeft) and verts are the
+#        same corners in 3D display space (meters).
+#
+#   Wish to draw a warped image onto $disp with image $im corners {a b c d} layer N
+#     Draws an Image stretched into an arbitrary quad (in the canvas'
+#     surface coordinates; display pixels for a display).
+
+When the quad changer is /quadChange/ &\
+     the quad library is /quadLib/ &\
+     the pose library is /poseLib/ &\
+     display /disp/ has width /dw/ height /dh/ &\
+     display /disp/ has intrinsics /intr/ &\
+     /someone/ wishes /p/ has mac display quad &\
+     /p/ has quad /q/ {
+    fn quadChange
+    set verts [$quadLib vertices [quadChange $q "display $disp"]]
+    set pts [lmap v $verts { $poseLib project $intr $dw $dh $v }]
+    Claim $p has mac display quad $pts on display $disp with vertices $verts
+}
+
+# Projects 3D display-space points (meters) to display pixels, for
+# quads we compute ourselves (like a window sheet spanned by two
+# handles).
+When the pose library is /poseLib/ &\
+     display /disp/ has width /dw/ height /dh/ &\
+     display /disp/ has intrinsics /intr/ {
+    fn projectToMacDisplay {verts} {
+        lmap v $verts { $poseLib project $intr $dw $dh $v }
+    }
+    Claim display $disp has mac point projector [fn projectToMacDisplay]
+}
+
+When /someone/ wishes to draw a warped image onto /p/ with /...options/ &\
+     /p/ has canvas /id/ with /...wiOptions/ &\
+     /p/ has canvas projection /surfaceToClip/ {
+    # HACK: /...options/ can match with no options at all.
+    if {![info exists options] || ![dict exists $options image]} { return }
+
+    set im [dict get $options image]
+    lassign [dict get $options corners] a b c d
+    set layer [dict getdef $options layer 0]
+    set res [list [dict get $wiOptions width] [dict get $wiOptions height]]
+
+    Wish the GPU loads image $im as texture
+    When the GPU has loaded image $im as texture /gim/ {
+        Wish the GPU draws pipeline "image" onto canvas $id with arguments \
+            [list $res $surfaceToClip $gim $a $b $c $d] layer $layer
+    }
+}
