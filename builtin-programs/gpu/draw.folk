@@ -65,6 +65,7 @@ $cc code [subst {
         VkSwapchainKHR swapchain;
         uint32_t swapchainImageCount;
         VkFormat swapchainImageFormat;
+        VkImageView* swapchainImageViews;
         VkFramebuffer* swapchainFramebuffers;
         VkExtent2D swapchainExtent;
 
@@ -305,7 +306,7 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         ds->swapchainExtent = extent;
     }
 
-    VkImageView swapchainImageViews[ds->swapchainImageCount]; {
+    ds->swapchainImageViews = calloc(ds->swapchainImageCount, sizeof(VkImageView)); {
         for (size_t i = 0; i < ds->swapchainImageCount; i++) {
             VkImageViewCreateInfo createInfo = {0};
             createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -321,7 +322,7 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
             createInfo.subresourceRange.levelCount = 1;
             createInfo.subresourceRange.baseArrayLayer = 0;
             createInfo.subresourceRange.layerCount = 1;
-            $[vktry {vkCreateImageView(device, &createInfo, NULL, &swapchainImageViews[i])}]
+            $[vktry {vkCreateImageView(device, &createInfo, NULL, &ds->swapchainImageViews[i])}]
         }
     }
 
@@ -332,7 +333,7 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
     // Set up framebuffers
     ds->swapchainFramebuffers = (VkFramebuffer *) malloc(sizeof(VkFramebuffer) * ds->swapchainImageCount);
     for (size_t i = 0; i < ds->swapchainImageCount; i++) {
-        VkImageView attachments[] = { swapchainImageViews[i] };
+        VkImageView attachments[] = { ds->swapchainImageViews[i] };
 
         VkFramebufferCreateInfo framebufferInfo = {0};
         framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -363,6 +364,29 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
     }
 
     return ds;
+}
+# Tears down everything initDisplay made, including the surface, so
+# that the next initDisplay sets the display's mode from scratch.
+$cc proc closeDisplay {DisplayState* ds} void {
+    pthread_mutex_lock(graphicsQueueMutex_ptr());
+    vkQueueWaitIdle(*graphicsQueue_ptr());
+    pthread_mutex_unlock(graphicsQueueMutex_ptr());
+
+    for (uint32_t i = 0; i < ds->swapchainImageCount; i++) {
+        vkDestroyFramebuffer(device, ds->swapchainFramebuffers[i], NULL);
+        vkDestroyImageView(device, ds->swapchainImageViews[i], NULL);
+        vkDestroySemaphore(device, ds->renderFinishedSemaphores[i], NULL);
+    }
+    vkDestroySemaphore(device, ds->imageAvailableSemaphore, NULL);
+    vkDestroyFence(device, ds->inFlightFence, NULL);
+    vkDestroySwapchainKHR(device, ds->swapchain, NULL);
+    vkDestroySurfaceKHR(*instance_ptr(), ds->surface, NULL);
+    $[expr { $useGlfw ? { glfwDestroyWindow(ds->window); } : {} }]
+
+    free(ds->swapchainFramebuffers);
+    free(ds->swapchainImageViews);
+    free(ds->renderFinishedSemaphores);
+    free(ds);
 }
 $cc proc getDisplayWidth {DisplayState* ds} uint32_t { return ds->swapchainExtent.width; }
 $cc proc getDisplayHeight {DisplayState* ds} uint32_t { return ds->swapchainExtent.height; }
@@ -547,6 +571,9 @@ tracy setThreadName "gpu"
 
 # Track initialized displays: dict mapping display name -> DisplayState*
 set displays [dict create]
+# Display name -> timestamp of the last restart wish we acted on.
+set displayRestarts [dict create]
+set warnedMissingDisplays [dict create]
 
 set kGpu [tracy makeString "gpu"]
 set kLatency [tracy makeString "latency"]
@@ -655,6 +682,19 @@ while true {
         }
     }
 
+    # Close any display that someone wants restarted; it gets
+    # initialized again (which sets its mode again) just below.
+    foreach result [Query! /someone/ wishes the GPU restarts display /display/ as of /timestamp/] {
+        dict with result {}
+        if {$timestamp <= [dict getdef $displayRestarts $display 0]} { continue }
+        dict set displayRestarts $display $timestamp
+        if {$display eq "glfw" || ![dict exists $displays $display]} { continue }
+
+        puts stderr "gpu/draw: Restarting display '$display'"
+        $drawLib closeDisplay [dict get $displays $display]
+        dict unset displays $display
+    }
+
     # Query active displays; init new ones on first sight.
     foreach result $useDisplays {
         set display [dict get $result display]
@@ -662,20 +702,26 @@ while true {
 
         if {![dict exists $displays $display]} {
             if {[llength [Query! $::thisNode has display $display with /...any/]] == 0} {
-                puts stderr "gpu/draw: Display '$display' is wished but not enumerated; skipping"
-                dict set displays $display missing
+                # It may get enumerated later (if it's still waking
+                # up, for example), so we look again next frame.
+                if {![dict exists $warnedMissingDisplays $display]} {
+                    puts stderr "gpu/draw: Display '$display' is wished but not enumerated; waiting for it"
+                    dict set warnedMissingDisplays $display true
+                }
                 continue
             }
-            set ds [$drawLib initDisplay $display \
-                        $displayOpts(width) $displayOpts(height) \
-                        $displayOpts(refreshRate)]
+            dict unset warnedMissingDisplays $display
+            try {
+                set ds [$drawLib initDisplay $display \
+                            $displayOpts(width) $displayOpts(height) \
+                            $displayOpts(refreshRate)]
+            } on error e {
+                puts stderr "gpu/draw: Failed to init display '$display' ($e); will retry"
+                continue
+            }
             dict set displays $display $ds
             Assert! display $display has width [$drawLib getDisplayWidth $ds] \
                 height [$drawLib getDisplayHeight $ds]
-
-        } elseif {[dict get $displays $display] eq "missing"} {
-            # TODO: Allow for retry if display is plugged in later?
-            continue
         }
     }
 
@@ -685,7 +731,6 @@ while true {
 
     # Draw to each active display.
     dict for {displayName ds} $displays {
-        if {$ds eq "missing"} { continue }
         $gpu drawStart $ds
 
         set drawCount 0
