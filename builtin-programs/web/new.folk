@@ -31,6 +31,8 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
         <input id="regionAngleRange" type="range" value="0" min="0" max="360" step="0.1" oninput="this.nextElementSibling.value = `angle: ${this.value}&deg;`; regionAngle = this.value; handleDrag();">
         <output>angle: 0&deg;</output>
       </p>
+      <label id="displayPicker" hidden>Display <select id="displaySelect"></select></label>
+      <p id="displayError" role="alert" hidden>No displays available.</p>
       <div id="error"></div>
     </div>
 
@@ -44,6 +46,9 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
   const ele = document.getElementById('dragme');
   const codeEle = document.getElementById("code");
   const angleEle = document.getElementById("regionAngleRange");
+  const displayPicker = document.getElementById("displayPicker");
+  const displaySelect = document.getElementById("displaySelect");
+  const displayError = document.getElementById("displayError");
   const errorEle = document.getElementById("error");
   
 
@@ -52,6 +57,7 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
   const mouseDownHandler = function (e) {
     if (e.target == codeEle) return;
     if (e.target == angleEle) return;
+    if (displayPicker.contains(e.target)) return;
     if (errorEle.contains(e.target)) return;
 
     // Get the current mouse position
@@ -168,11 +174,28 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
     }));
   });
 
+  displaySelect.addEventListener('change', handleDrag);
+  ws.watchCollected(tcl`display /disp/ has width /displayWidth/ height /displayHeight/`, results => {
+    const previousDisplay = displaySelect.value;
+    const displays = [...new Set(results.map(({disp}) => disp))].sort();
+    displaySelect.replaceChildren(...displays.map(disp => new Option(disp, disp)));
+    if (displays.includes(previousDisplay)) displaySelect.value = previousDisplay;
+    displayPicker.hidden = displays.length < 2;
+    displayError.hidden = displays.length > 0;
+
+    if (displays.length === 0) {
+      ws.hold('quad', '');
+    }
+    handleDrag();
+  });
+
   function handleDrag() {
     let [top, left, w, h] = [ele.offsetTop, ele.offsetLeft, ele.offsetWidth, ele.offsetHeight];
     ws.hold('geom', tcl`
       Claim ${program} has resolved geometry {width ${w / 2000} height ${h / 2000}}
    `);
+    if (displaySelect.selectedIndex < 0) return;
+
     ws.hold('quad', tcl`
       package require linalg
       namespace import ::math::linearalgebra::add
@@ -181,7 +204,8 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
       namespace import ::math::linearalgebra::scale
 
       Require! the quad library is /quadLib/
-      Require! display /disp/ has width /displayWidth/ height /displayHeight/
+      set disp ${displaySelect.value}
+      Require! display $disp has width /displayWidth/ height /displayHeight/
 
       set x [expr {int(double(${(left + (left/window.innerWidth) * w)}) * (double($displayWidth) / ${window.innerWidth}))}]
       set y [expr {int(double(${(top + (top/window.innerHeight) * h)}) * (double($displayHeight) / ${window.innerHeight}))}]
