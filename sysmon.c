@@ -24,17 +24,16 @@
 #include "common.h"
 #include "epoch.h"
 #include "db.h"
+#include "worker.h"
 
 extern void installLocalStdoutAndStderr(int stdoutfd, int stderrfd);
 
 // TODO: declare these in folk.h or something.
-extern ThreadControlBlock threads[];
 extern Db* db;
 extern void trace(const char* format, ...);
 extern void HoldStatementGlobally(const char *key, double version,
                                   Clause *clause, long keepMs, Destructor* destructor,
                                   const char *sourceFileName, int sourceLineNumber);
-extern void workerReactivateOrSpawn();
 extern void dbGarbageCollectAtomicallys(Db* db, int64_t now);
 
 // How many ms are in each tick? You probably want this to be less
@@ -75,8 +74,8 @@ void sysmon() {
     // First: check that we have a reasonable amount of free RAM.
     // TODO: move this check to userspace.
     if (currentTick % 1000 == 0) {
-        // assuming that ticks happen every 2ms, this should happen
-        // every 2s.
+        // assuming that ticks happen every 3ms, this should happen
+        // every 3s.
         checkRam();
     }
 
@@ -108,7 +107,13 @@ void sysmon() {
     // Third: collect garbage.
     epochGlobalCollect();
 
-    // Fourth: reap Atomically versions / attached statements that
+    // Fourth: go through all running workers, and find ones who have
+    // been running their current work item for longer than grace
+    // period & have a pending cancellation request; we should try to
+    // signal those workers now to forcibly terminate them.
+    workerCancelPending();
+
+    // Fifth: reap Atomically versions / attached statements that
     // haven't had a new convergence in 'a long time'.
     if (currentTick % 20 == 0) { // every 60ms or so.
         int64_t nowNs = timestamp_get(CLOCK_MONOTONIC);
@@ -121,7 +126,7 @@ void sysmon() {
     // fully online yet.
     ///////////////////////////////////
 
-    // Fifth: manage the pool of worker threads.
+    // Sixth: manage the pool of worker threads.
     // How many workers are _not_ blocked on I/O?
 #ifdef __linux__
     int notBlockedWorkersCount = 0;
@@ -158,7 +163,7 @@ void sysmon() {
     }
 #endif
 
-    // Sixth: update the time statements in the database.
+    // Seventh: update the time statements in the database.
     int64_t timeNs = timestamp_get(CLOCK_REALTIME);
 
     Clause* internalTimeClause = clauseFormat(

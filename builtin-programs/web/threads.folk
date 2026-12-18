@@ -1,17 +1,9 @@
 set threadMonitorLib [apply {{} {
     set cc [C]
     $cc cflags -I. -I./vendor/tracy/public
-    $cc include "workqueue.h"
-    $cc include "common.h"
+    $cc include "worker.h"
+    $cc include "vendor/c11-queues/mpmc_queue.h"
     $cc code {
-        extern ThreadControlBlock threads[];
-        extern int _Atomic threadCount;
-
-        extern Db* db;
-
-        extern int unsafe_workQueueCopy(WorkQueueItem* into, int maxn, WorkQueue* q);
-        extern void traceItem(char* buf, size_t bufsz, WorkQueueItem item);
-
         Jim_Obj* itemToStringObj(WorkQueueItem item) {
             char buf[10000]; traceItem(buf, sizeof(buf), item);
             return Jim_NewStringObj(interp, buf, -1);
@@ -83,11 +75,6 @@ set threadMonitorLib [apply {{} {
         return Jim_NewEmptyStringObj(interp);
     }
 
-    $cc code {
-        #include "vendor/c11-queues/mpmc_queue.h"
-        extern struct mpmc_queue globalWorkQueue;
-        extern _Atomic int globalWorkQueueSize;
-    }
     $cc proc globalWorkQueueAvailable {} size_t {
         return mpmc_queue_available(&globalWorkQueue);
     }

@@ -7,9 +7,7 @@
 #include <string.h>
 
 #include <pthread.h>
-#include <signal.h>
 #include <stdatomic.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #if __has_include ("tracy/TracyC.h")
@@ -21,6 +19,7 @@
 #include "epoch.h"
 #include "sysmon.h"
 #include "db.h"
+#include "worker.h"
 
 #include "vendor/stb_ds.h"
 
@@ -441,13 +440,16 @@ void listOfEdgeToAdd(ListEdgeCheckerFn checker, void* checkerArg,
     // the statement. Use it.
     (*listPtr)->edges[(*listPtr)->nEdges++] = to;
 }
-void listOfEdgeToRemove(ListOfEdgeTo* list, uint64_t to) {
-    assert(list != NULL);
+static size_t listOfEdgeToRemove(ListOfEdgeTo* list, uint64_t to) {
+    size_t remaining = 0;
     for (size_t i = 0; i < list->nEdges; i++) {
-        if (list->edges[i] == to) {
-            list->edges[i] = to;
+        if (list->edges[i] != to) {
+            list->edges[remaining++] = list->edges[i];
         }
     }
+    size_t removed = list->nEdges - remaining;
+    list->nEdges = remaining;
+    return removed;
 }
 
 // Given listPtr, moves all non-EMPTY edges to the front, then updates
@@ -481,17 +483,27 @@ static void listOfEdgeToDefragment(ListEdgeCheckerFn checker, void* checkerArg,
 ////////////////////////////////////////////////////////////
 
 Statement* statementAcquire(Db* db, StatementRef ref) {
-    if (ref.idx == 0) { return NULL; }
+    if (statementRefIsNull(ref) || ref.idx >= sizeof(db->statementPool) / sizeof(db->statementPool[0])) {
+        return NULL;
+    }
 
     Statement* s = &db->statementPool[ref.idx];
+    GenRc genRc = s->genRc;
+    if (!genRc.alive && genRc.rc == 0) { return NULL; }
+
     if (genRcAcquire(&s->genRc, ref.gen)) {
         return s;
     }
     return NULL;
 }
 Statement* statementUnsafeGet(Db* db, StatementRef ref) {
-    if (ref.idx == 0) { return NULL; }
-    return &db->statementPool[ref.idx];
+    if (statementRefIsNull(ref) || ref.idx >= sizeof(db->statementPool) / sizeof(db->statementPool[0])) {
+        return NULL;
+    }
+
+    Statement* stmt = &db->statementPool[ref.idx];
+    GenRc genRc = stmt->genRc;
+    return genRc.gen == ref.gen && genRc.rc > 0 ? stmt : NULL;
 }
 
 static void statementDestroy(Statement* stmt);
@@ -505,6 +517,15 @@ bool statementCheck(Db* db, StatementRef ref) {
     Statement* s = &db->statementPool[ref.idx];
     GenRc genRc = s->genRc;
     return ref.gen >= 0 && ref.gen == genRc.gen;
+}
+
+bool statementIsAlive(Db* db, StatementRef ref) {
+    if (statementRefIsNull(ref) || ref.idx >= sizeof(db->statementPool) / sizeof(db->statementPool[0])) {
+        return false;
+    }
+
+    GenRc genRc = db->statementPool[ref.idx].genRc;
+    return genRc.alive && genRc.gen == ref.gen;
 }
 
 StatementRef statementRef(Db* db, Statement* stmt) {
@@ -918,6 +939,29 @@ static void matchAddChildStatement(Db* db, Match* match, StatementRef child) {
     listOfEdgeToAdd(statementChecker, db, &list, child.val);
     atomic_store_explicit(&match->childStatements, list, memory_order_relaxed);
 }
+
+bool matchRetractStatement(Db* db, Match* match, StatementRef ref) {
+    if (match == NULL) { return false; }
+
+    // Claim the child edges before releasing them, so match teardown
+    // cannot release the same ownership a second time.
+    pthread_mutex_lock(&match->childStatementsMutex);
+    ListOfEdgeTo* children = atomic_load_explicit(&match->childStatements, memory_order_relaxed);
+    size_t removed = children == NULL || children == CHILD_STATEMENTS_REMOVING
+        ? 0 : listOfEdgeToRemove(children, ref.val);
+    pthread_mutex_unlock(&match->childStatementsMutex);
+
+    if (removed == 0) { return false; }
+
+    Statement* stmt = statementAcquire(db, ref);
+    if (stmt != NULL) {
+        for (size_t i = 0; i < removed; i++) {
+            statementDecrParentCountAndMaybeRemoveSelf(db, stmt);
+        }
+        statementRelease(db, stmt);
+    }
+    return true;
+}
 void matchAddDestructor(Match* m, Destructor* d) {
     pthread_mutex_lock(&m->destructorSetMutex);
     destructorSetAdd(&m->destructorSet, d);
@@ -931,16 +975,17 @@ void matchInheritStatementDestructors(Match* match, Statement* stmt) {
     pthread_mutex_unlock(&stmt->destructorSetMutex);
 }
 
+bool matchIsAlive(Match* match) {
+    GenRc state = match->genRc;
+    return state.alive;
+}
+
 void matchCompleted(Match* match) {
     match->isCompleted = true;
 }
 // Call matchRemoveSelf when ANY of the match's parent statements is
 // removed.
 //
-// FIXME: Make this thread-safe (if called by multiple removers at the
-// same time, it shouldn't double-free).
-extern ThreadControlBlock threads[];
-extern void traceItem(char* buf, size_t bufsz, WorkQueueItem item);
 void matchRemoveSelf(Db* db, Match* match) {
     /* assert(match > &db->matchPool[0] && match < &db->matchPool[65536]); */
     AtomicallyVersion* version = atomic_load(&match->pinnedAtomicallyVersion);
@@ -988,22 +1033,7 @@ void matchRemoveSelf(Db* db, Match* match) {
     free(childStatements);
 
     if (!match->isCompleted) {
-        // Signal the match worker thread to terminate the match
-        // execution.
-        ThreadControlBlock *workerThread = &threads[match->workerThreadIndex];
-        if (timestamp_get(workerThread->clockid) - workerThread->currentItemStartTimestamp > 100000000) {
-            mutexLock(&workerThread->currentItemMutex);
-            WorkQueueItem item = workerThread->currentItem;
-            mutexUnlock(&workerThread->currentItemMutex);
-
-            char buf[10000]; traceItem(buf, sizeof(buf), item);
-            fprintf(stderr, "KILL (%.150s)\n", buf);
-#ifdef __LINUX__
-            syscall(SYS_tgkill, getpid(), workerThread->tid, SIGUSR1);
-#else
-            kill(workerThread->tid, SIGUSR1);
-#endif
-        }
+        workerRequestCancellation(match->workerThreadIndex, matchRef(db, match));
     }
 }
 

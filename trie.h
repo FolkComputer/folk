@@ -62,28 +62,28 @@ const Trie* trieNew();
 // doesn't need to worry about ownership.
 const Trie* trieAdd(const Trie* trie,
                     void *(*alloc)(size_t), void (*retire)(void*),
-                    Clause* c, uint64_t value);
+                    const Clause* c, uint64_t value);
 
 // Returns a new Trie that is `trie` with all clauses matching
 // `pattern` removed. Fills `results` with the values of all removed
 // clauses.
 const Trie* trieRemove(const Trie* trie,
                        void *(*alloc)(size_t), void (*retire)(void*),
-                       Clause* pattern,
+                       const Clause* pattern,
                        uint64_t* results, size_t maxResults,
                        int* resultCount);
 
 // Fills `results` with the values of all clauses matching `pattern`.
-int trieLookup(const Trie* trie, Clause* pattern,
+int trieLookup(const Trie* trie, const Clause* pattern,
                uint64_t* results, size_t maxResults);
 
 // Only looks for literal matches of `literal` in the trie (does not
 // treat /variable/ as a variable). Used to check for an
 // already-existing statement whenever a statement is inserted.
-int trieLookupLiteral(const Trie* trie, Clause* literal,
+int trieLookupLiteral(const Trie* trie, const Clause* literal,
                       uint64_t* results, size_t maxResults);
 
-bool trieScanVariable(Term* term, char* outVarName, int sizeOutVarName);
+bool trieScanVariable(const Term* term, char* outVarName, int sizeOutVarName);
 bool trieVariableNameIsNonCapturing(const char* varName);
 
 #endif

@@ -41,6 +41,8 @@ inline void tfree(void *ptr) {
 
 #include "epoch.h"
 
+#include "worker.h"
+
 // See: https://aturon.github.io/blog/2015/08/27/epoch/#epoch-based-reclamation
 
 #define EPOCH_GARBAGE_MAX 1048576
@@ -61,7 +63,8 @@ typedef struct EpochThreadState {
     _Atomic int epochCounter;
 } EpochThreadState;
 
-#define EPOCH_THREADS_MAX 100
+// +1 for sysmon.
+#define EPOCH_THREADS_MAX (THREADS_MAX + 1)
 static EpochThreadState threadStates[EPOCH_THREADS_MAX];
 
 static __thread EpochThreadState *threadState;

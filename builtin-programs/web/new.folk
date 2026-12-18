@@ -6,6 +6,18 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
         body { overflow: hidden; }
+        #error {
+          contain: inline-size;
+          margin: 1em 0;
+          user-select: text;
+          cursor: auto;
+        }
+        #error pre {
+          margin: 0;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+        }
+        #error > div + div { margin-top: 1em; }
     </style>
   </head>
   <body>
@@ -19,7 +31,9 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
         <input id="regionAngleRange" type="range" value="0" min="0" max="360" step="0.1" oninput="this.nextElementSibling.value = `angle: ${this.value}&deg;`; regionAngle = this.value; handleDrag();">
         <output>angle: 0&deg;</output>
       </p>
-      <pre id="error"></pre>
+      <label id="displayPicker" hidden>Display <select id="displaySelect"></select></label>
+      <p id="displayError" role="alert" hidden>No displays available.</p>
+      <div id="error"></div>
     </div>
 
     <script src="/lib/folk.js"></script>
@@ -32,6 +46,9 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
   const ele = document.getElementById('dragme');
   const codeEle = document.getElementById("code");
   const angleEle = document.getElementById("regionAngleRange");
+  const displayPicker = document.getElementById("displayPicker");
+  const displaySelect = document.getElementById("displaySelect");
+  const displayError = document.getElementById("displayError");
   const errorEle = document.getElementById("error");
   
 
@@ -40,6 +57,8 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
   const mouseDownHandler = function (e) {
     if (e.target == codeEle) return;
     if (e.target == angleEle) return;
+    if (displayPicker.contains(e.target)) return;
+    if (errorEle.contains(e.target)) return;
 
     // Get the current mouse position
     x = e.clientX;
@@ -113,49 +132,61 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
     Wish ${program} has a canvas
   `);
 
-  function formatErrorInfo(errorInfoDict) {
-    errorInfoDict = loadDict(errorInfoDict);
-    const stacktrace = errorInfoDict['-errorinfo'];
+  function formatError(message, tokens) {
+    const [, file, line] = tokens;
+    const lines = [file ? `${file}:${line}: Error: ${message}` : message];
 
-    // Parse the stacktrace list (simplified Tcl list parser)
-    // Format: [proc file line cmd proc file line cmd ...]
-    const frames = [];
-    const tokens = loadList(stacktrace);
-
-    // Group tokens into frames of 4: proc, file, line, cmd
+    // Jim stack frames contain four fields: proc, file, line, and command.
     for (let i = 0; i + 3 < tokens.length; i += 4) {
-      const [proc, file, line, cmd] = tokens.slice(i, i + 4);
-      frames.push({ proc, file, line, cmd });
-    }
-
-    if (frames.length === 0) return errorInfoDict;
-
-    // Format like Jim's errorInfo: "file:line: Error: msg\nstackdump"
-    const firstFrame = frames[0];
-    let result = "";
-
-    if (firstFrame.file && firstFrame.file !== "") {
-      result = `${firstFrame.file}:${firstFrame.line}: Error: `;
-    }
-
-    // Extract error message (usually in the cmd of first frame)
-    result += `${firstFrame.cmd}\n`;
-
-    // Add stackdump
-    for (const frame of frames) {
-      if (frame.file && frame.file !== "") {
-        result += `in ${frame.proc} called at ${frame.file}:${frame.line}\n`;
-      } else {
-        result += `in ${frame.proc}\n`;
+      const [proc, file, line] = tokens.slice(i, i + 3);
+      const location = file ? `${file}:${line}` : "";
+      if (proc && location) {
+        lines.push(`in ${proc} called at ${location}`);
+      } else if (proc || location) {
+        lines.push(proc ? `in ${proc}` : `at ${location}`);
       }
     }
 
-    return result.trim();
+    return lines.join('\n');
   }
 
-  ws.watchCollected(tcl`${program} has error /something/ with info /errorInfo/`, errors => {
+  ws.watchCollected(tcl`${program} has error /message/ with info /info/`, errors => {
     errorEle.style.backgroundColor = errors.length ? "#f55" : "";
-    errorEle.innerText = errors.map(e => formatErrorInfo(e.errorInfo)).join('\n');
+    errorEle.replaceChildren(...errors.map(({message, info}) => {
+      const tokens = loadList(loadDict(info)['-errorinfo'] ?? "");
+      const entry = document.createElement('div');
+      const trace = document.createElement('pre');
+      trace.textContent = formatError(message, tokens);
+      entry.append(trace);
+
+      const command = tokens[3];
+      if (command) {
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = 'Failing command';
+        const commandText = document.createElement('pre');
+        commandText.textContent = command;
+        details.append(summary, commandText);
+        entry.append(details);
+      }
+
+      return entry;
+    }));
+  });
+
+  displaySelect.addEventListener('change', handleDrag);
+  ws.watchCollected(tcl`display /disp/ has width /displayWidth/ height /displayHeight/`, results => {
+    const previousDisplay = displaySelect.value;
+    const displays = [...new Set(results.map(({disp}) => disp))].sort();
+    displaySelect.replaceChildren(...displays.map(disp => new Option(disp, disp)));
+    if (displays.includes(previousDisplay)) displaySelect.value = previousDisplay;
+    displayPicker.hidden = displays.length < 2;
+    displayError.hidden = displays.length > 0;
+
+    if (displays.length === 0) {
+      ws.hold('quad', '');
+    }
+    handleDrag();
   });
 
   function handleDrag() {
@@ -163,6 +194,8 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
     ws.hold('geom', tcl`
       Claim ${program} has resolved geometry {width ${w / 2000} height ${h / 2000}}
    `);
+    if (displaySelect.selectedIndex < 0) return;
+
     ws.hold('quad', tcl`
       package require linalg
       namespace import ::math::linearalgebra::add
@@ -171,7 +204,8 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
       namespace import ::math::linearalgebra::scale
 
       Require! the quad library is /quadLib/
-      Require! display /disp/ has width /displayWidth/ height /displayHeight/
+      set disp ${displaySelect.value}
+      Require! display $disp has width /displayWidth/ height /displayHeight/
 
       set x [expr {int(double(${(left + (left/window.innerWidth) * w)}) * (double($displayWidth) / ${window.innerWidth}))}]
       set y [expr {int(double(${(top + (top/window.innerHeight) * h)}) * (double($displayHeight) / ${window.innerHeight}))}]

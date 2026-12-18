@@ -1,0 +1,157 @@
+# Headless test for builtin-programs/video.folk. The sound goes to a
+# stub audio library, so no sound card is needed.
+#
+# Needs ffmpeg and ffprobe in PATH.
+
+When { source builtin-programs/image/image-lib.folk }
+When { source builtin-programs/collect.folk }
+set cc [C]
+$cc code {
+    typedef struct AudioStream { int unused; } AudioStream;
+    static AudioStream theStream;
+    static int _Atomic soundBytes;
+}
+$cc proc audioStreamOpen {int r int c} AudioStream* { return &theStream; }
+$cc proc audioStreamSetVolume {AudioStream* s double v} void {}
+$cc proc audioStreamWrite {AudioStream* s Jim_Obj* pcm} void {
+    int len; Jim_GetString(pcm, &len); soundBytes += len;
+}
+$cc proc audioStreamClose {AudioStream* s} void {}
+$cc proc soundBytesWritten {} int { return soundBytes; }
+set fake [$cc compile]
+Claim the audio library is $fake
+When { source builtin-programs/video.folk }
+
+set dir [string trim [exec mktemp -d]]
+set clip $dir/clip.mp4
+exec ffmpeg -nostdin -loglevel quiet \
+    -f lavfi -i testsrc=duration=3:size=320x240:rate=30000/1001 \
+    -f lavfi -i sine=frequency=440:duration=3 \
+    -f lavfi -i color=duration=3:size=80x60:rate=12 -map 1:a -map 0:v -map 2:v \
+    -pix_fmt yuv420p -c:a aac -shortest $clip
+
+When we should play /where/ {
+    Wish prog plays video $clip with position $where
+    Wish other plays video $clip with muted true rate 1x
+}
+proc errors {} { lmap r [Query! /p/ has error /e/ with info /i/] { dict get $r e } }
+
+proc ffmpegs {} { lsort [split [string trim [exec sh -c "pgrep -P [pid] ffmpeg; true"]] "\n"] }
+proc ffmpegArgs {} {
+    exec sh -c "for p in \$(pgrep -P [pid] ffmpeg); do ps -ww -o args= -p \$p; done; true"
+}
+proc eventually {script} {
+    for {set i 0} {$i < 200} {incr i} {
+        if {[uplevel 1 $script]} { return 1 }
+        sleep 0.05
+    }
+    return 0
+}
+proc drawn {p position} {
+    eventually { expr {[llength [Query! /x/ wishes $p displays image /im/ with position $position]] == 1} }
+}
+proc frame {p} {
+    set rows [Query! $p has video /path/ frame /im/]
+    expr {[llength $rows] ? [dict get [lindex $rows 0] im] : {}}
+}
+set ::failed 0
+proc check {what ok} {
+    puts "[expr {$ok ? "ok  " : "FAIL"}] $what"
+    if {!$ok} { set ::failed 1 }
+}
+
+Assert! we should play {0 0}
+check "both videos start" [eventually { expr {[frame prog] ne {} && [frame other] ne {}} }]
+set playing [ffmpegs]
+puts "errors so far: [errors]"
+check "one ffmpeg per playing video" [expr {[llength $playing] == 2}]
+check "use the first video stream's fractional rate" [string match "*fps=29.9700*" [ffmpegArgs]]
+check "frames are 320x240" [expr {[dict getdef [frame prog] width 0] == 320 && [dict getdef [frame prog] height 0] == 240}]
+check "frames are drawn with the image options" [drawn prog {0 0}]
+check "video-only options still draw" [drawn other {0 0}]
+check "sound comes in" [eventually { expr {[$fake soundBytesWritten] > 0} }]
+check "duration is claimed" \
+    [expr {[llength [Query! prog has video $clip duration /d/]] == 1}]
+
+# Moving a video doesn't restart it.
+Assert! we should play {0.1 0}
+Retract! we should play {0 0}
+sleep 1
+check "moving it keeps the same ffmpeg" [expr {[ffmpegs] eq $playing}]
+check "and draws it in the new place" [drawn prog {0.1 0}]
+
+# Other programs change it while it plays.
+Assert! card wishes prog is paused
+sleep 0.5
+set held [frame prog]
+sleep 0.5
+check "paused holds the frame" [expr {[frame prog] eq $held}]
+foreach t {99s 2.5s 2.5s} {
+    set held [frame prog]
+    Notify: seek video on prog to $t
+    check "seek to $t while paused (including repeats)" [eventually {
+        expr {[frame prog] ni [list {} $held]}
+    }]
+    if {$t eq "99s"} {
+        check "past the end loops" [expr {[llength [ffmpegs]] == 2 && ![string match "* -ss *" [ffmpegArgs]]}]
+    } else {
+        check "seek reaches 2.5s" [string match "* -ss 2.5 *" [ffmpegArgs]]
+    }
+}
+set held [frame prog]
+sleep 0.5
+check "and holds it" [expr {[frame prog] eq $held}]
+Assert! card wishes prog plays from 0.5s to 1.5s
+check "a range ending before the current position restarts at its start" [eventually {
+    regexp { -t 1\.0 -ss 0\.5 [^\n]*fps=29\.9700} [ffmpegArgs]
+}]
+Retract! card wishes prog plays from 0.5s to 1.5s
+Retract! card wishes prog is paused
+
+Assert! card wishes prog is cropped to {0.25 0.25 0.5 0.5}
+Assert! card wishes prog is sped up by 2x
+Assert! card wishes prog plays from 1.0s to 2.0s
+Assert! card wishes prog is reversed
+sleep 3
+check "cropped frames are 160x120" [eventually { expr {[dict getdef [frame prog] width 0] == 160} }]
+set before [frame prog]
+sleep 0.5
+check "still playing (reversed, faster, a range)" [expr {[frame prog] ne $before}]
+check "still one ffmpeg per video" [eventually { expr {[llength [ffmpegs]] == 2} }]
+check "seconds and speed reach ffmpeg" [eventually {
+    string match "* -ss 1.0 -t *setpts=PTS/2.0,*" [ffmpegArgs]
+}]
+
+Retract! we should play {0.1 0}
+sleep 2
+check "retracting leaves no ffmpeg" [expr {[ffmpegs] eq {{}} || [ffmpegs] eq {}}]
+check "and no frame" [expr {[frame prog] eq {}}]
+check "and no seek" [expr {[Query! /p/ has video /path/ seek /t/ at /when/] eq {}}]
+foreach {key bad} {from 500ms from 1 to 2 rate 2 rate 2X} {
+    Assert! card wishes odd plays video $clip with $key $bad
+    check "$key rejects $bad by name" [eventually { string match "*'$bad'*" [errors] }]
+    Retract! card wishes odd plays video $clip with $key $bad
+    check "the error goes when its wish does" [eventually { expr {[errors] eq {}} }]
+}
+Assert! card wishes short plays video $clip
+check "the short wish plays" [drawn short {0 0}]
+Notify: seek video on short to 1.5
+check "seeks require seconds" [eventually { string match "*'1.5'*" [errors] }]
+Retract! card wishes short plays video $clip
+check "seek error clears" [eventually { expr {[errors] eq {}} }]
+
+exec ffmpeg -nostdin -loglevel quiet -f lavfi -i testsrc=duration=1:size=64x48:rate=120 $dir/fast.mp4
+Assert! card wishes fast plays video $dir/fast.mp4
+check "frame rates are kept to 60" [eventually { string match "*fps=60.0*" [ffmpegArgs] }]
+Retract! card wishes fast plays video $dir/fast.mp4
+
+# An empty first run must fail, not loop forever looking for a frame.
+exec touch $dir/bad.mp4
+Assert! card wishes bad plays video $dir/bad.mp4 with reverse true from 1s
+check "a bad file stops with an error" [eventually { string match "*could not play*" [errors] }]
+Retract! card wishes bad plays video $dir/bad.mp4 with reverse true from 1s
+check "no errors or processes remain" [eventually { expr {[errors] eq {} && [ffmpegs] in {{} {{}}}} }]
+
+exec rm -rf $dir
+puts [expr {$::failed ? "FAIL" : "PASS"}]
+Exit! $::failed

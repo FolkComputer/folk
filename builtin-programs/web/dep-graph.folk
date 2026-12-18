@@ -22,7 +22,7 @@ set dbDotify {{dbLib db} {
         if {$match eq "(Match*) 0x0"} { continue }
 
         set matchPtrCount [$dbLib matchPtrCount $db $matchRef]
-        set matchIsAlive [$dbLib matchIsAlive $db $matchRef]
+        set matchIsAlive [$dbLib matchRefIsAlive $db $matchRef]
         lappend dot "<$matchRef> \[label=\"$matchRef (alive? $matchIsAlive) ($matchPtrCount)\"\];"
         foreach childStatementRef [$dbLib childStatements $db $matchRef] {
             lappend dot "<$matchRef> -> <$childStatementRef>;"
