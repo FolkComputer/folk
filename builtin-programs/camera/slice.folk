@@ -55,6 +55,10 @@ When the image library is /imageLib/ &\
          camera /cam/ has intrinsics /cameraIntrinsics/ &\
          camera /cam/ has frame /frame/ at timestamp /timestamp/ &\
          /p/ has quad /q/ {
+
+        set space [$quadLib space $q]
+        if {!($space eq $cam || [string match "display *" $space])} { return }
+
         lassign [cameraSliceGeometry $frame $q $cam $cameraIntrinsics] vertices width aspect
         Wish $p has camera slice with width $width
         When $p has camera slice /slice/ with width $width {
@@ -66,6 +70,10 @@ When the image library is /imageLib/ &\
          camera /cam/ has intrinsics /cameraIntrinsics/ &\
          camera /cam/ has frame /frame/ at timestamp /timestamp/ &\
          /p/ has quad /q/ {
+
+        set space [$quadLib space $q]
+        if {!($space eq $cam || [string match "display *" $space])} { return }
+
         if {![string is integer -strict $width] || $width <= 0} {
             error "camera slice width must be a positive integer: $width"
         }
