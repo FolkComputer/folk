@@ -68,11 +68,7 @@ if flashing from a Mac] -- Ubuntu doesn't have a good kernel for Pi 5)
 
 1.  Install dependencies:
 
-        sudo apt install rsync git cmake libturbojpeg0-dev libpng-dev libdrm-dev pkg-config v4l-utils vulkan-tools libvulkan-dev libvulkan1 meson libgbm-dev glslc vulkan-validationlayers ghostscript console-data kbd psmisc zlib1g-dev libssl-dev automake libtool autoconf-archive ffmpeg
-
-    (When prompted while installing `console-data` for `Policy for
-handling keymaps` type `3` (meaning `3. Keep kernel keymap`) and
-press `Enter`)
+        sudo apt install rsync git cmake libturbojpeg0-dev libpng-dev libdrm-dev pkg-config v4l-utils vulkan-tools libvulkan-dev libvulkan1 meson libgbm-dev glslc vulkan-validationlayers ghostscript psmisc zlib1g-dev libssl-dev automake libtool autoconf-archive ffmpeg
 
     1. on a non-NVIDIA GPU: `sudo apt install mesa-vulkan-drivers`
     1. on an NVIDIA GPU: run `sudo ubuntu-drivers install nvidia:580`
