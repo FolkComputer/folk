@@ -202,7 +202,7 @@ static int RetractFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     return (JIM_OK);
 }
 
-static void reactToNewStatement(StatementRef ref);
+static void reactToNewStatement(StatementRef ref, const Trie* prevTrie);
 
 int64_t _Atomic latestVersion = 0; // TODO: split by key?
 // Note: returns an acquired statement that the caller should release.
@@ -222,11 +222,6 @@ Statement* HoldStatementGloballyAcquiring(const char *key, double version,
                               sourceFileName, sourceLineNumber,
                               destructor, inheritDestructorsFromMatch,
                               &oldRef);
-
-    if (newStmt != NULL) {
-        StatementRef newRef = statementRef(db, newStmt);
-        reactToNewStatement(newRef);
-    }
 
     if (!statementRefIsNull(oldRef)) {
         Statement* stmt;
@@ -326,8 +321,6 @@ static StatementRef Say(Clause* clause, long keepMs,
 
     if (stmt != NULL) {
         StatementRef ref = statementRef(db, stmt);
-
-        reactToNewStatement(ref);
 
         dbInflightDecr(db, stmt);
         statementRelease(db, stmt);
@@ -1188,8 +1181,15 @@ static Clause* unsubscriptionizeClause(Clause* subscribeClause) {
 
 // React to the addition of a new statement: fire any pertinent
 // existing Whens & if the new statement is a When, then fire it with
-// respect to any pertinent existing statements. 
-static void reactToNewStatement(StatementRef ref) {
+// respect to any pertinent existing statements.
+//
+// Called inside the insertion epoch with prevTrie, the immutable trie
+// snapshot immediately before this statement's CAS commit:
+//   1. Thread A: Add to DB <Claim Omar is a person> (T0 -> T1)
+//   2. Thread B: Add to DB <When /someone/ is a person { ... }> (T1 -> T2)
+//   3. Thread A: React using prevTrie T0 -> does not see When
+//   4. Thread B: React using prevTrie T1 -> finds Claim -> evals once
+static void reactToNewStatement(StatementRef ref, const Trie* prevTrie) {
     // This is just to ensure clause validity.
     Statement* stmt = statementAcquire(db, ref);
     if (stmt == NULL) { return; }
@@ -1218,7 +1218,7 @@ static void reactToNewStatement(StatementRef ref) {
         } else {
             // Scan the existing statement set for any
             // already-existing matching statements.
-            ResultSet* existingMatchingStatements = dbQuery(db, pattern);
+            ResultSet* existingMatchingStatements = dbQueryTrie(prevTrie, pattern);
             for (int i = 0; i < existingMatchingStatements->nResults; i++) {
                 pushRunWhenBlock(ref, pattern,
                                  existingMatchingStatements->results[i]);
@@ -1227,7 +1227,7 @@ static void reactToNewStatement(StatementRef ref) {
 
             Clause* claimizedPattern = claimizeClause(pattern);
             if (claimizedPattern) {
-                existingMatchingStatements = dbQuery(db, claimizedPattern);
+                existingMatchingStatements = dbQueryTrie(prevTrie, claimizedPattern);
                 for (int i = 0; i < existingMatchingStatements->nResults; i++) {
                     pushRunWhenBlock(ref, claimizedPattern,
                                      existingMatchingStatements->results[i]);
@@ -1242,24 +1242,6 @@ static void reactToNewStatement(StatementRef ref) {
         }
     }
 
-    // Add to DB <Claim Omar is a person>
-    // Add to DB <When /someone/ is a person { ... }>
-    // React to <Claim Omar is a person>: finds When -> evals
-    // React to <When /someone/ is a person>: finds Claim -> evals (DOUBLE EVAL)
-
-    // (is the double eval even bad?)
-
-    // FIXME: What if a when is added that matches us at this point?
-    // We're already in the DB, so the when will fire itself with
-    // respect to us in the DB, but we'll also see it here, so we'll
-    // fire with respect to it in the DB.
-
-    // sequence number? react completion flag?
-
-    // Solution? Some kind of lookaside buffer with a list of patterns
-    // that are being contended over? Some kind of locks? Reversible
-    // transactions? Like is this whole thing a transaction.
-    
     // Trigger any already-existing reactions to the addition of this
     // statement (look for Whens that are already in the database).
     {
@@ -1267,7 +1249,7 @@ static void reactToNewStatement(StatementRef ref) {
         //   -> when the time is 3 /__lambda/ with environment /__env/
         Clause* whenizedClause = whenizeClause(clause);
 
-        ResultSet* existingReactingWhens = dbQuery(db, whenizedClause);
+        ResultSet* existingReactingWhens = dbQueryTrie(prevTrie, whenizedClause);
         /* trace("Adding stmt: existing reacting whens (%d)", */
         /*       existingReactingWhens->nResults); */
         for (int i = 0; i < existingReactingWhens->nResults; i++) {
@@ -1296,7 +1278,7 @@ static void reactToNewStatement(StatementRef ref) {
         Clause* unclaimizedClause = unclaimizeClause(clause);
         Clause* whenizedUnclaimizedClause = whenizeClause(unclaimizedClause);
 
-        ResultSet* existingReactingWhens = dbQuery(db, whenizedUnclaimizedClause);
+        ResultSet* existingReactingWhens = dbQueryTrie(prevTrie, whenizedUnclaimizedClause);
         clauseFreeBorrowed(unclaimizedClause);
         clauseFreeBorrowed(whenizedUnclaimizedClause);
 
@@ -1355,10 +1337,6 @@ void runWorkItem(WorkQueueItem item) {
                                         MATCH_REF_NULL, NULL, NULL,
                                         NULL);
         if (stmt != NULL) {
-            StatementRef ref = statementRef(db, stmt);
-
-            reactToNewStatement(ref);
-
             dbInflightDecr(db, stmt);
             statementRelease(db, stmt);
         }
@@ -1464,6 +1442,7 @@ int main(int argc, char** argv) {
 
     // Set up database.
     db = dbNew();
+    dbSetOnInsertCallback(db, reactToNewStatement);
 
     workerInitQueues();
     blockStatsInit();

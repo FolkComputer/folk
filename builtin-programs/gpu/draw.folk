@@ -114,34 +114,39 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
             FOLK_ERROR("Failed to create GLFW window surface");
         }
     } : [csubst {
-        // Search through displays to find the one matching display name
-        int retries = 0;
+        // Search through displays to find the one matching display name.
+        // Pre-size a stack buffer to avoid the extra count-only probe (~60 ms on NVIDIA).
         VkDisplayKHR chosenDisplay = VK_NULL_HANDLE;
-        while (true) {
-            uint32_t displayCount;
-            vkGetPhysicalDeviceDisplayPropertiesKHR(physicalDevice, &displayCount, NULL);
-            VkDisplayPropertiesKHR displayProps[displayCount];
-            vkGetPhysicalDeviceDisplayPropertiesKHR(physicalDevice, &displayCount, displayProps);
-
+        VkDisplayPropertiesKHR stackProps[16];
+        VkDisplayPropertiesKHR* displayProps = stackProps;
+        uint32_t displayCount = 16;
+        VkResult dispRes = vkGetPhysicalDeviceDisplayPropertiesKHR(
+            physicalDevice, &displayCount, displayProps);
+        if (dispRes == VK_INCOMPLETE) {
+            dispRes = vkGetPhysicalDeviceDisplayPropertiesKHR(
+                physicalDevice, &displayCount, NULL);
+            if (dispRes == VK_SUCCESS) {
+                displayProps = malloc(sizeof(VkDisplayPropertiesKHR) * (displayCount ? displayCount : 1));
+                if (displayProps == NULL) {
+                    free(ds);
+                    FOLK_ERROR("Out of memory enumerating displays\n");
+                }
+                dispRes = vkGetPhysicalDeviceDisplayPropertiesKHR(
+                    physicalDevice, &displayCount, displayProps);
+            }
+        }
+        if (dispRes == VK_SUCCESS) {
             for (uint32_t i = 0; i < displayCount; i++) {
                 if (displayProps[i].displayName && strcmp(displayProps[i].displayName, display) == 0) {
                     chosenDisplay = displayProps[i].display;
                     break;
                 }
             }
-            if (chosenDisplay != VK_NULL_HANDLE) {
-                break;
-            }
-
-            retries++;
-            if (retries > 10) {
-                free(ds);
-                FOLK_ERROR("Failed to find display '%s'\n", display);
-            } else {
-                fprintf(stderr, "gpu/draw: Failed to find display '%s'; retrying (retry %d).\n",
-                        display, retries);
-                usleep(1000000);
-            }
+        }
+        if (displayProps != stackProps) { free(displayProps); }
+        if (chosenDisplay == VK_NULL_HANDLE) {
+            free(ds);
+            FOLK_ERROR("Failed to find display '%s'\n", display);
         }
 
         // Search through modes to find one matching width, height, and refreshRate
@@ -547,6 +552,8 @@ tracy setThreadName "gpu"
 
 # Track initialized displays: dict mapping display name -> DisplayState*
 set displays [dict create]
+set warnedMissing [dict create]
+set retryAfterMs [dict create]
 
 set kGpu [tracy makeString "gpu"]
 set kLatency [tracy makeString "latency"]
@@ -655,27 +662,40 @@ while true {
         }
     }
 
-    # Query active displays; init new ones on first sight.
+    # Query active displays; init new ones once enumerated (retrying if initially absent).
+    set useDisplays [Query! /someone/ wishes $::thisNode uses display /display/ with /...displayOpts/]
+    set nowMs [clock milliseconds]
     foreach result $useDisplays {
         set display [dict get $result display]
         set displayOpts [dict get $result displayOpts]
+        if {$useGlfw && $display ne "glfw"} { continue }
+        if {!$useGlfw && $display eq "glfw"} { continue }
 
         if {![dict exists $displays $display]} {
             if {[llength [Query! $::thisNode has display $display with /...any/]] == 0} {
-                puts stderr "gpu/draw: Display '$display' is wished but not enumerated; skipping"
-                dict set displays $display missing
+                if {![dict exists $warnedMissing $display]} {
+                    puts stderr "gpu/draw: Display '$display' is wished but not enumerated; waiting"
+                    dict set warnedMissing $display true
+                }
                 continue
             }
-            set ds [$drawLib initDisplay $display \
-                        $displayOpts(width) $displayOpts(height) \
-                        $displayOpts(refreshRate)]
+            if {[dict exists $retryAfterMs $display] && $nowMs < [dict get $retryAfterMs $display]} {
+                continue
+            }
+            try {
+                set ds [$drawLib initDisplay $display \
+                            $displayOpts(width) $displayOpts(height) \
+                            $displayOpts(refreshRate)]
+            } on error e {
+                puts stderr "gpu/draw: Failed to init display '$display': $e; retrying in 1s"
+                dict set retryAfterMs $display [expr {$nowMs + 1000}]
+                continue
+            }
+            dict unset warnedMissing $display
+            dict unset retryAfterMs $display
             dict set displays $display $ds
             Assert! display $display has width [$drawLib getDisplayWidth $ds] \
                 height [$drawLib getDisplayHeight $ds]
-
-        } elseif {[dict get $displays $display] eq "missing"} {
-            # TODO: Allow for retry if display is plugged in later?
-            continue
         }
     }
 
@@ -685,7 +705,6 @@ while true {
 
     # Draw to each active display.
     dict for {displayName ds} $displays {
-        if {$ds eq "missing"} { continue }
         $gpu drawStart $ds
 
         set drawCount 0
@@ -706,7 +725,7 @@ while true {
     tracy frameMarkNamed $kGpu
 
     if {$useGlfw} { $drawLib poll }
-    # TODO: sleep for 5ms or something?
+    if {[dict size $displays] == 0} { sleep 0.05 }
 }
 
 }
