@@ -461,6 +461,9 @@ $gpuc proc copyImageToRgba {Image im Image ret} void {
 
 $gpuc code [csubst {
     GpuTextureHandle allocateGpuTextureHandle() {
+        const long initialDelayNs = 5000000;
+        const long maxDelayNs = 640000000;
+        struct timespec delay = {0, initialDelayNs};
         for (;;) {
             for (int i = 0; i < getMaxTextures(); i++) {
                 bool notAlive = false;
@@ -469,12 +472,14 @@ $gpuc code [csubst {
                     return i;
                 }
             }
-            fprintf(stderr, "gpu/textures: Exceeded GPU max textures (%d):\n", getMaxTextures());
-            for (int i = 0; i < getMaxTextures(); i++) {
-                fprintf(stderr, "  %d: %s\n", i, gpuTextures[i].alive ? gpuTextures[i].description : "<not alive>");
+            if (delay.tv_nsec == initialDelayNs) {
+                fprintf(stderr, "gpu/textures: Exceeded GPU max textures (%d):\n", getMaxTextures());
+                for (int i = 0; i < getMaxTextures(); i++) {
+                    fprintf(stderr, "  %d: %s\n", i, gpuTextures[i].alive ? gpuTextures[i].description : "<not alive>");
+                }
             }
-            struct timespec ts = {0, 5000000};
-            nanosleep(&ts, NULL);
+            nanosleep(&delay, NULL);
+            if (delay.tv_nsec < maxDelayNs) delay.tv_nsec *= 2;
         }
     }
 }]
