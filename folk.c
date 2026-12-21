@@ -795,6 +795,7 @@ void eval(const char* code) {
 // Evaluator
 //////////////////////////////////////////////////////////
 
+// Takes ownership of unshared `envStackObj` (mutated and freed by runBlock).
 static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
                     const char *sourceFileName, int sourceLineNumber,
                     Jim_Obj *envStackObj) {
@@ -818,6 +819,7 @@ static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
         if (env == NULL) {
             // Unification failed.
             Jim_DecrRefCount(interp, bodyObj);
+            Jim_DecrRefCount(interp, envStackObj);
             return JIM_OK;
         }
 
@@ -825,6 +827,10 @@ static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
             fprintf(stderr, "runBlock: Too many bindings in env: %d\n",
                     env->nBindings);
             Jim_DecrRefCount(interp, bodyObj);
+            Jim_DecrRefCount(interp, envStackObj);
+            for (int i = 0; i < env->nBindings; i++) {
+                Jim_DecrRefCount(interp, env->bindings[i].value);
+            }
             free(env);
             return JIM_ERR;
         }
