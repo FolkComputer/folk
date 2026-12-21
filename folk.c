@@ -883,11 +883,21 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
     Statement* when = NULL;
     Statement* stmt = NULL;
     when = statementAcquire(db, whenRef);
-    if (when == NULL) { return; }
+    if (when == NULL) {
+        if (!statementRefIsNull(stmtRef)) {
+            stmt = statementAcquire(db, stmtRef);
+            if (stmt != NULL) {
+                dbInflightDecr(db, stmt);
+                statementRelease(db, stmt);
+            }
+        }
+        return;
+    }
 
     if (!statementRefIsNull(stmtRef)) {
         stmt = statementAcquire(db, stmtRef);
         if (stmt == NULL) {
+            dbInflightDecr(db, when);
             statementRelease(db, when);
             return;
         }
