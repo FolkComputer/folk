@@ -236,6 +236,11 @@ typedef struct Statement {
     // keepRemovalPending is true.
     _Atomic int parentCount;
 
+    // How many RUN_WHEN work items triggered by this statement are
+    // currently waiting in work queues (incremented on enqueue,
+    // decremented on dequeue or discard).
+    _Atomic int queuedReactions;
+
     // These fields form one lifecycle state and must only be read or
     // written while lifecycleMutex is held. keepGeneration invalidates
     // timers that were scheduled before a statement was revived.
@@ -585,6 +590,7 @@ static StatementRef statementNew(Db* db, Clause* clause,
         dbAtomicallyVersionInflightIncr(atomicallyVersions[i]);
     }
     stmt->parentCount = 1;
+    atomic_store(&stmt->queuedReactions, 0);
     stmt->keepRemovalPending = false;
     stmt->keepGeneration = 0;
     stmt->removing = false;
@@ -668,6 +674,13 @@ int statementIncompleteChildMatchesCount(Db* db, Statement* stmt) {
  done:
     pthread_mutex_unlock(&stmt->childMatchesMutex);
     return count;
+}
+
+void statementQueuedReactionsIncr(Statement* stmt) {
+    atomic_fetch_add(&stmt->queuedReactions, 1);
+}
+void statementQueuedReactionsDecr(Statement* stmt) {
+    atomic_fetch_sub(&stmt->queuedReactions, 1);
 }
 
 static bool matchChecker(void* db, uint64_t ref) {
@@ -1776,4 +1789,17 @@ Statement* dbHoldStatement(Db* db,
         clauseFree(clause);
         return NULL;
     }
+}
+
+bool dbHoldHasQueuedReactions(Db* db, const char* key) {
+    mutexLock(&db->holdsMutex);
+    Hold* hold = shgetp_null(db->holds, key);
+    StatementRef ref = hold != NULL ? hold->statement : STATEMENT_REF_NULL;
+    mutexUnlock(&db->holdsMutex);
+
+    Statement* stmt = statementAcquire(db, ref);
+    if (stmt == NULL) { return false; }
+    bool hasQueued = atomic_load(&stmt->queuedReactions) > 0;
+    statementRelease(db, stmt);
+    return hasQueued;
 }

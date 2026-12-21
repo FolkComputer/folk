@@ -889,6 +889,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
             stmt = statementAcquire(db, stmtRef);
             if (stmt != NULL) {
                 dbInflightDecr(db, stmt);
+                statementQueuedReactionsDecr(stmt);
                 statementRelease(db, stmt);
             }
         }
@@ -902,6 +903,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
             statementRelease(db, when);
             return;
         }
+        statementQueuedReactionsDecr(stmt);
     }
     // Note that we have acquired `when` and `stmt` at this point, and
     // we hold them until Tcl evaluation terminates.
@@ -1073,17 +1075,18 @@ static void runSubscribeBlock(StatementRef subscribeRef, Clause* subscribePatter
 // freed) by the eventual handler of the block.
 static void pushRunWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef stmtRef) {
     // TODO: Ideally we wouldn't re-acquire.
-    Statement* stmt = statementAcquire(db, whenRef);
-    Statement* when = statementAcquire(db, stmtRef);
-    if (stmt != NULL) {
-        dbInflightIncr(stmt);
-        statementRelease(db, stmt);
-    }
+    Statement* when = statementAcquire(db, whenRef);
+    Statement* stmt = statementAcquire(db, stmtRef);
     if (when != NULL) {
         dbInflightIncr(when);
         statementRelease(db, when);
     }
-    
+    if (stmt != NULL) {
+        dbInflightIncr(stmt);
+        statementQueuedReactionsIncr(stmt);
+        statementRelease(db, stmt);
+    }
+
     appropriateWorkQueuePush((WorkQueueItem) {
        .op = RUN_WHEN,
        .runWhen = {
@@ -1353,6 +1356,7 @@ bool discardIfDeadRunWhen(WorkQueueItem item) {
         Statement* stmt = statementAcquire(db, item.runWhen.stmt);
         if (stmt != NULL) {
             dbInflightDecr(db, stmt);
+            statementQueuedReactionsDecr(stmt);
             statementRelease(db, stmt);
         }
     }

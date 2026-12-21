@@ -77,6 +77,8 @@ char* statementSourceFileName(Statement* stmt);
 int statementSourceLineNumber(Statement* stmt);
 
 int statementIncompleteChildMatchesCount(Db* db, Statement* stmt);
+void statementQueuedReactionsIncr(Statement* stmt);
+void statementQueuedReactionsDecr(Statement* stmt);
 
 void statementAddDestructor(Statement* stmt, Destructor* d);
 
@@ -208,5 +210,6 @@ Statement* dbHoldStatement(Db* db,
                            const char* sourceFileName, int sourceLineNumber,
                            Destructor* destructor, Match* inheritDestructorsFromMatch,
                            StatementRef* outOldStatement);
+bool dbHoldHasQueuedReactions(Db* db, const char* key);
 
 #endif
