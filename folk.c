@@ -83,13 +83,14 @@ static Jim_Obj* termsToJimObj(Jim_Interp* interp, int nTerms, Term* const terms[
 }
 
 static void destructorHelper(void* arg) {
-    // This dispatches an evaluation task to the global queue, so that
-    // this function can be invoked from sysmon (which doesn't have
-    // its own Tcl interpreter & work queue).
+    // Route through appropriateWorkQueuePush so worker-triggered
+    // destructors run on the worker's local deque, while destructors
+    // invoked from sysmon (which has self == NULL and no local work
+    // queue) still go to the global queue.
 
     char* code = (char*) arg;
 
-    globalWorkQueuePush((WorkQueueItem) {
+    appropriateWorkQueuePush((WorkQueueItem) {
             .op = EVAL,
             .eval = { .code = code }
         });
