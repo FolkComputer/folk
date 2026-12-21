@@ -51,7 +51,8 @@ When the image library is /imageLib/ &\
 
         lassign [cameraSliceGeometry $fWidth $fHeight $q $cameraIntrinsics] vertices width aspect
         Wish $p has camera slice with width $width
-        When $p has camera slice /slice/ with width $width {
+        When -atomicallyWithKey [list camera-slice-default $p] \
+             $p has camera slice /slice/ with width $width {
             Claim $p has camera slice $slice
         }
     }
