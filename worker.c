@@ -49,16 +49,20 @@ void globalWorkQueuePush(WorkQueueItem item) {
     globalWorkQueueSize++;
 }
 static WorkQueueItem globalWorkQueueTake(void) {
-    WorkQueueItem ret = { .op = NONE };
-    if (globalWorkQueueSize > 0) {
+    while (globalWorkQueueSize > 0) {
         WorkQueueItem* pullee;
-        if (mpmc_queue_pull(&globalWorkQueue, (void **)&pullee)) {
-            globalWorkQueueSize--;
-            ret = *pullee;
-            free(pullee);
+        if (!mpmc_queue_pull(&globalWorkQueue, (void **)&pullee)) {
+            break;
         }
+        globalWorkQueueSize--;
+        WorkQueueItem ret = *pullee;
+        free(pullee);
+        if (discardIfDeadRunWhen(ret)) {
+            continue;
+        }
+        return ret;
     }
-    return ret;
+    return (WorkQueueItem) { .op = NONE };
 }
 
 void appropriateWorkQueuePush(WorkQueueItem item) {
@@ -143,6 +147,7 @@ static void workerRun(WorkQueueItem item) {
         while (true) {
             WorkQueueItem item = workQueueTake(self->workQueue);
             if (item.op == NONE) { break; }
+            if (discardIfDeadRunWhen(item)) { continue; }
             globalWorkQueuePush(item);
         }
 
@@ -280,6 +285,9 @@ void workerLoop(void) {
         if (item.op == NONE) {
             continue;
         }
+        if (discardIfDeadRunWhen(item)) {
+            continue;
+        }
 
         workerRun(item);
     }
@@ -340,6 +348,7 @@ void workerExit(void) {
         while (true) {
             WorkQueueItem item = workQueueTake(self->workQueue);
             if (item.op == NONE) { break; }
+            if (discardIfDeadRunWhen(item)) { continue; }
             globalWorkQueuePush(item);
         }
     }

@@ -1336,6 +1336,30 @@ static void Notify(Clause* toNotify) {
     free(query);
 }
 
+bool discardIfDeadRunWhen(WorkQueueItem item) {
+    if (item.op != RUN_WHEN) { return false; }
+
+    bool whenAlive = statementIsAlive(db, item.runWhen.when);
+    bool stmtAlive = statementRefIsNull(item.runWhen.stmt) ||
+        statementIsAlive(db, item.runWhen.stmt);
+    if (whenAlive && stmtAlive) { return false; }
+
+    Statement* when = statementAcquire(db, item.runWhen.when);
+    if (when != NULL) {
+        dbInflightDecr(db, when);
+        statementRelease(db, when);
+    }
+    if (!statementRefIsNull(item.runWhen.stmt)) {
+        Statement* stmt = statementAcquire(db, item.runWhen.stmt);
+        if (stmt != NULL) {
+            dbInflightDecr(db, stmt);
+            statementRelease(db, stmt);
+        }
+    }
+    clauseFree(item.runWhen.whenPattern);
+    return true;
+}
+
 void runWorkItem(WorkQueueItem item) {
     if (item.op == ASSERT) {
         /* printf("Assert (%s)\n", clauseToString(item.assert.clause)); */
