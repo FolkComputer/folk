@@ -327,10 +327,17 @@ void sysmonScheduleRemoveAfter(StatementRef stmtRef, int afterMs,
         }
     }
     if (i == REMOVE_LATER_MAX) {
-        fprintf(stderr, "sysmon: Ran out of remove-later slots!");
+        fprintf(stderr, "sysmon: Ran out of remove-later slots!\n");
         for (int i = 0; i < REMOVE_LATER_MAX; i++) {
-            fprintf(stderr, "  %d: (%.200s)\n", i,
-                    clauseToString(statementClause(statementAcquire(db, removeLater[i].stmt))));
+            Statement* stmt = statementAcquire(db, removeLater[i].stmt);
+            if (stmt != NULL) {
+                char* s = clauseToString(statementClause(stmt));
+                fprintf(stderr, "  %d: (%.200s)\n", i, s);
+                free(s);
+                statementRelease(db, stmt);
+            } else {
+                fprintf(stderr, "  %d: (<cleared>)\n", i);
+            }
         }
         exit(1);
     }
