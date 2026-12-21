@@ -264,7 +264,8 @@ void workerLoop(void) {
         }
 
         WorkQueueItem item = { .op = NONE };
-        if (schedtick % 61 == 0) {
+        int globalQueueInterval = globalWorkQueueSize >= 64 ? 2 : 8;
+        if (schedtick % globalQueueInterval == 0) {
             item = globalWorkQueueTake();
         }
         if (item.op == NONE) {
