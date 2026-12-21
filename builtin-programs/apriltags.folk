@@ -98,7 +98,7 @@ fn makeAprilTagDetector {TAG_FAMILY QUAD_DECIMATE NTHREADS} {
                                              size, angle);
         }
 
-        zarray_destroy(detections);
+        apriltag_detections_destroy(detections);
         if (gray.components == 3) free(grayBuf);
 
         Jim_Obj* result = Jim_NewListObj(interp, detectionObjs, detectionCount);
