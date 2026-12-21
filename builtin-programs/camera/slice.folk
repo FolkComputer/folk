@@ -5,14 +5,12 @@
 When the image library is /imageLib/ &\
      the quad library is /quadLib/ &\
      the pose library is /poseLib/ {
-    fn cameraSliceGeometry {frame q cameraIntrinsics} {
+    fn cameraSliceGeometry {fWidth fHeight q cameraIntrinsics} {
         package require linalg
         namespace import \
             ::math::linearalgebra::sub \
             ::math::linearalgebra::norm \
 
-        set fWidth [$imageLib Image_width $frame]
-        set fHeight [$imageLib Image_height $frame]
         tracy zoneBegin
         tracy zoneName "projectQuad"
         set vertices [lmap v [$quadLib vertices $q] {
@@ -47,11 +45,11 @@ When the image library is /imageLib/ &\
     }
 
     When /someone/ wishes /p/ has camera slice &\
+         camera /cam/ has width /fWidth/ height /fHeight/ &\
          camera /cam/ has intrinsics /cameraIntrinsics/ &\
-         camera /cam/ has frame /frame/ at timestamp /timestamp/ &\
          /p/ has quad /q/ in space /cam/ {
 
-        lassign [cameraSliceGeometry $frame $q $cameraIntrinsics] vertices width aspect
+        lassign [cameraSliceGeometry $fWidth $fHeight $q $cameraIntrinsics] vertices width aspect
         Wish $p has camera slice with width $width
         When $p has camera slice /slice/ with width $width {
             Claim $p has camera slice $slice
@@ -60,13 +58,15 @@ When the image library is /imageLib/ &\
 
     When /someone/ wishes /p/ has camera slice with width /width/ &\
          camera /cam/ has intrinsics /cameraIntrinsics/ &\
-         camera /cam/ has frame /frame/ at timestamp /timestamp/ &\
-         /p/ has quad /q/ in space /cam/ {
+         /p/ has quad /q/ in space /cam/ &\
+         camera /cam/ has frame /frame/ at timestamp /timestamp/ {
 
         if {![string is integer -strict $width] || $width <= 0} {
             error "camera slice width must be a positive integer: $width"
         }
-        lassign [cameraSliceGeometry $frame $q $cameraIntrinsics] vertices defaultWidth aspect
+        set fWidth [$imageLib Image_width $frame]
+        set fHeight [$imageLib Image_height $frame]
+        lassign [cameraSliceGeometry $fWidth $fHeight $q $cameraIntrinsics] vertices defaultWidth aspect
         set height [expr {int($width * $aspect)}]
         tracy zoneBegin
         tracy zoneName "warpQuad"
