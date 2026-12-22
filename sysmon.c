@@ -53,6 +53,8 @@ RemoveLater removeLater[REMOVE_LATER_MAX];
 
 int64_t _Atomic tick;
 
+static int64_t lastClockTimeTick;
+
 int64_t timestampAtBoot;
 int targetNotBlockedWorkersCount;
 
@@ -163,17 +165,23 @@ void sysmon() {
     }
 #endif
 
-    // Seventh: update the time statements in the database.
+    // Seventh: update the time statements in the database. Skip an
+    // update while reactions from the previous tick are still waiting
+    // in the queue so superseded ticks cannot pile up.
     int64_t timeNs = timestamp_get(CLOCK_REALTIME);
 
-    Clause* internalTimeClause = clauseFormat(
-        "sysmon.c claims the internal time is %f",
-        (double)timeNs / 1000000000.0);
-    HoldStatementGlobally("internal-time", currentTick,
-                          internalTimeClause, 0, NULL,
-                          "sysmon.c", __LINE__);
+    if (!dbHoldHasQueuedReactions(db, "internal-time")) {
+        Clause* internalTimeClause = clauseFormat(
+            "sysmon.c claims the internal time is %f",
+            (double)timeNs / 1000000000.0);
+        HoldStatementGlobally("internal-time", currentTick,
+                              internalTimeClause, 0, NULL,
+                              "sysmon.c", __LINE__);
+    }
 
-    if (currentTick % 3 == 0) {
+    if (currentTick - lastClockTimeTick >= 3 &&
+        !dbHoldHasQueuedReactions(db, "clock-time")) {
+        lastClockTimeTick = currentTick;
         Clause* clockTimeClause = clauseFormat(
             "sysmon.c claims the clock time is %f",
             (double)timeNs / 1000000000.0);
@@ -319,10 +327,17 @@ void sysmonScheduleRemoveAfter(StatementRef stmtRef, int afterMs,
         }
     }
     if (i == REMOVE_LATER_MAX) {
-        fprintf(stderr, "sysmon: Ran out of remove-later slots!");
+        fprintf(stderr, "sysmon: Ran out of remove-later slots!\n");
         for (int i = 0; i < REMOVE_LATER_MAX; i++) {
-            fprintf(stderr, "  %d: (%.200s)\n", i,
-                    clauseToString(statementClause(statementAcquire(db, removeLater[i].stmt))));
+            Statement* stmt = statementAcquire(db, removeLater[i].stmt);
+            if (stmt != NULL) {
+                char* s = clauseToString(statementClause(stmt));
+                fprintf(stderr, "  %d: (%.200s)\n", i, s);
+                free(s);
+                statementRelease(db, stmt);
+            } else {
+                fprintf(stderr, "  %d: (<cleared>)\n", i);
+            }
         }
         exit(1);
     }

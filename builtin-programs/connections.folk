@@ -13,18 +13,17 @@
 
 When /anyone/ wishes /source/ is connected to /sink/ {
     Wish $source is connected to $sink from centroid to centroid
+    Wish $source is connected to $sink with _ _
 }
 When /anyone/ wishes /source/ is dynamically connected to /sink/ {
     Wish $source is dynamically connected to $sink from centroid to centroid
+    Wish $source is dynamically connected to $sink with _ _
 }
 
 When the quad library is /quadLib/ &\
      the pose library is /poseLib/ &\
-     the quad changer is /quadChange/ &\
      display /disp/ has width /w/ height /h/ &\
      display /disp/ has intrinsics /intr/ {
-
-    fn quadChange
 
     # Anchor point (3D, display space) from the 4 corners of a quad.
     fn connectionsMid {a b} {
@@ -57,16 +56,14 @@ When the quad library is /quadLib/ &\
         return $pts
     }
 
-    When /anyone/ wishes /source/ is connected to /sink/ {
-        Wish $source is connected to $sink with _ _
-    }
     When /anyone/ wishes /source/ is connected to /sink/ with /...options/ &\
-         /source/ has quad /q1/ & /sink/ has quad /q2/ {
+         /source/ has quad /q1/ in space "display $disp" &\
+         /sink/ has quad /q2/ in space "display $disp" {
         if {$source eq $sink} { return }
 
-        # Anchor points: quad -> display space -> projector pixels
-        set v1 [$quadLib vertices [quadChange $q1 "display $disp"]]
-        set v2 [$quadLib vertices [quadChange $q2 "display $disp"]]
+        # Anchor points: quad (display space) -> projector pixels
+        set v1 [$quadLib vertices $q1]
+        set v2 [$quadLib vertices $q2]
         set a [$poseLib project $intr $w $h \
                    [connectionsAnchor $v1 [dict getdef $options from centroid]]]
         set b [$poseLib project $intr $w $h \
@@ -85,16 +82,14 @@ When the quad library is /quadLib/ &\
             p0 $p0 p1 $p1 p2 $p2 color $color layer $layer
     }
 
-    When /anyone/ wishes /source/ is dynamically connected to /sink/ {
-        Wish $source is dynamically connected to $sink with _ _
-    }
     When /anyone/ wishes /source/ is dynamically connected to /sink/ with /...options/ &\
-         /source/ has quad /q1/ & /sink/ has quad /q2/ {
+         /source/ has quad /q1/ in space "display $disp" &\
+         /sink/ has quad /q2/ in space "display $disp" {
         if {$source eq $sink} { return }
 
-        # Anchor points: quad -> display space -> projector pixels
-        set v1 [$quadLib vertices [quadChange $q1 "display $disp"]]
-        set v2 [$quadLib vertices [quadChange $q2 "display $disp"]]
+        # Anchor points: quad (display space) -> projector pixels
+        set v1 [$quadLib vertices $q1]
+        set v2 [$quadLib vertices $q2]
         set a [$poseLib project $intr $w $h \
                    [connectionsAnchor $v1 [dict getdef $options from centroid]]]
         set b [$poseLib project $intr $w $h \

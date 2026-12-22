@@ -49,16 +49,20 @@ void globalWorkQueuePush(WorkQueueItem item) {
     globalWorkQueueSize++;
 }
 static WorkQueueItem globalWorkQueueTake(void) {
-    WorkQueueItem ret = { .op = NONE };
-    if (globalWorkQueueSize > 0) {
+    while (globalWorkQueueSize > 0) {
         WorkQueueItem* pullee;
-        if (mpmc_queue_pull(&globalWorkQueue, (void **)&pullee)) {
-            globalWorkQueueSize--;
-            ret = *pullee;
-            free(pullee);
+        if (!mpmc_queue_pull(&globalWorkQueue, (void **)&pullee)) {
+            break;
         }
+        globalWorkQueueSize--;
+        WorkQueueItem ret = *pullee;
+        free(pullee);
+        if (discardIfDeadRunWhen(ret)) {
+            continue;
+        }
+        return ret;
     }
-    return ret;
+    return (WorkQueueItem) { .op = NONE };
 }
 
 void appropriateWorkQueuePush(WorkQueueItem item) {
@@ -143,6 +147,7 @@ static void workerRun(WorkQueueItem item) {
         while (true) {
             WorkQueueItem item = workQueueTake(self->workQueue);
             if (item.op == NONE) { break; }
+            if (discardIfDeadRunWhen(item)) { continue; }
             globalWorkQueuePush(item);
         }
 
@@ -264,7 +269,8 @@ void workerLoop(void) {
         }
 
         WorkQueueItem item = { .op = NONE };
-        if (schedtick % 61 == 0) {
+        int globalQueueInterval = globalWorkQueueSize >= 64 ? 2 : 8;
+        if (schedtick % globalQueueInterval == 0) {
             item = globalWorkQueueTake();
         }
         if (item.op == NONE) {
@@ -277,6 +283,9 @@ void workerLoop(void) {
             item = globalWorkQueueTake();
         }
         if (item.op == NONE) {
+            continue;
+        }
+        if (discardIfDeadRunWhen(item)) {
             continue;
         }
 
@@ -339,6 +348,7 @@ void workerExit(void) {
         while (true) {
             WorkQueueItem item = workQueueTake(self->workQueue);
             if (item.op == NONE) { break; }
+            if (discardIfDeadRunWhen(item)) { continue; }
             globalWorkQueuePush(item);
         }
     }

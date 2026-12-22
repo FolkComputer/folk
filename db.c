@@ -236,6 +236,11 @@ typedef struct Statement {
     // keepRemovalPending is true.
     _Atomic int parentCount;
 
+    // How many RUN_WHEN work items triggered by this statement are
+    // currently waiting in work queues (incremented on enqueue,
+    // decremented on dequeue or discard).
+    _Atomic int queuedReactions;
+
     // These fields form one lifecycle state and must only be read or
     // written while lifecycleMutex is held. keepGeneration invalidates
     // timers that were scheduled before a statement was revived.
@@ -346,6 +351,8 @@ typedef struct AtomicallyVersion {
     // parentRemovedTime, which effectively starts the countdown to
     // timeout for this version.
     int64_t _Atomic parentRemovedTime; // 0 at creation.
+
+    int _Atomic rc;
 } AtomicallyVersion;
 
 typedef struct AtomicallyVersionList {
@@ -364,7 +371,7 @@ typedef struct Atomically {
     // versions.
     AtomicallyVersionList* _Atomic allVersions;
 
-    AtomicallyVersion* _Atomic latestConvergedVersion;
+    int _Atomic latestConvergedNumber;
 
     // An interval of nanoseconds (100,000,000 = 100ms).
     int64_t timeout;
@@ -378,6 +385,18 @@ typedef struct Atomically {
     // the latest converged version.
 } Atomically;
 
+static void atomicallyVersionRetain(AtomicallyVersion* v) {
+    int prev = atomic_fetch_add(&v->rc, 1);
+    assert(prev > 0);
+}
+static void atomicallyVersionRelease(AtomicallyVersion* v) {
+    int prev = atomic_fetch_sub(&v->rc, 1);
+    assert(prev > 0);
+    if (prev == 1) {
+        free(v);
+    }
+}
+
 typedef struct Db {
     // Memory pool used to allocate statements.
     Statement statementPool[65536]; // slot 0 is reserved.
@@ -389,6 +408,8 @@ typedef struct Db {
 
     // Primary trie (index) used for queries.
     const Trie* _Atomic clauseToStatementRef;
+
+    DbOnInsertFn onInsert;
 
     // One for each Hold key, which always stores the highest-version
     // held statement for that key. We keep this map so that we can
@@ -580,9 +601,11 @@ static StatementRef statementNew(Db* db, Clause* clause,
         malloc(sizeof(AtomicallyVersion*) * atomicallyVersionsCount);
     for (int i = 0; i < atomicallyVersionsCount; i++) {
         stmt->atomicallyVersions[i] = atomicallyVersions[i];
+        atomicallyVersionRetain(atomicallyVersions[i]);
         dbAtomicallyVersionInflightIncr(atomicallyVersions[i]);
     }
     stmt->parentCount = 1;
+    atomic_store(&stmt->queuedReactions, 0);
     stmt->keepRemovalPending = false;
     stmt->keepGeneration = 0;
     stmt->removing = false;
@@ -616,6 +639,9 @@ static void statementDestroy(Statement* stmt) {
     pthread_mutex_unlock(&stmt->destructorSetMutex);
 
     pthread_mutex_destroy(&stmt->lifecycleMutex);
+    for (int i = 0; i < stmt->atomicallyVersionsCount; i++) {
+        atomicallyVersionRelease(stmt->atomicallyVersions[i]);
+    }
     free(stmt->atomicallyVersions);
 
     Clause* stmtClause = statementClause(stmt);
@@ -666,6 +692,13 @@ int statementIncompleteChildMatchesCount(Db* db, Statement* stmt) {
  done:
     pthread_mutex_unlock(&stmt->childMatchesMutex);
     return count;
+}
+
+void statementQueuedReactionsIncr(Statement* stmt) {
+    atomic_fetch_add(&stmt->queuedReactions, 1);
+}
+void statementQueuedReactionsDecr(Statement* stmt) {
+    atomic_fetch_sub(&stmt->queuedReactions, 1);
 }
 
 static bool matchChecker(void* db, uint64_t ref) {
@@ -918,6 +951,9 @@ static void matchDestroy(Match* match) {
     destructorSetReleaseAll(&match->destructorSet);
     pthread_mutex_unlock(&match->destructorSetMutex);
 
+    for (int i = 0; i < match->atomicallyVersionsCount; i++) {
+        atomicallyVersionRelease(match->atomicallyVersions[i]);
+    }
     free(match->atomicallyVersions);
 
     // Release store: synchronizes with matchNew's acquire load so that
@@ -1071,18 +1107,20 @@ void dbUnlockClauseToStatementRef(Db* db) {
     epochEnd();
 }
 
+void dbSetOnInsertCallback(Db* db, DbOnInsertFn onInsert) {
+    db->onInsert = onInsert;
+}
+
 // Query
-ResultSet* dbQuery(Db* db, Clause* pattern) {
+ResultSet* dbQueryTrie(const Trie* trie, Clause* pattern) {
     ResultSet *resultSet;
     size_t maxResults = 500;
     do {
         resultSet = malloc(SIZEOF_RESULTSET(maxResults));
 
-        epochBegin();
         resultSet->nResults =
-            trieLookup(db->clauseToStatementRef, pattern,
+            trieLookup(trie, pattern,
                        (uint64_t*) resultSet->results, maxResults);
-        epochEnd();
 
         if (resultSet->nResults < maxResults) {
             break;
@@ -1097,6 +1135,13 @@ ResultSet* dbQuery(Db* db, Clause* pattern) {
         free(resultSet);
     } while (true);
 
+    return resultSet;
+}
+
+ResultSet* dbQuery(Db* db, Clause* pattern) {
+    epochBegin();
+    ResultSet* resultSet = dbQueryTrie(db->clauseToStatementRef, pattern);
+    epochEnd();
     return resultSet;
 }
 
@@ -1119,6 +1164,7 @@ Atomically* dbGetOrCreateAtomically(Db* db, const char* key, int64_t timeout) {
                 atomically->key = strdup(key);
                 atomically->nextNumber = 0;
                 atomically->allVersions = NULL;
+                atomically->latestConvergedNumber = -1;
                 break;
             }
         }
@@ -1138,7 +1184,8 @@ static AtomicallyVersion* dbFreshAtomicallyVersion(Db* db, Atomically* atomicall
     AtomicallyVersion* atomicallyVersion = malloc(sizeof(AtomicallyVersion));
     atomicallyVersion->atomically = atomically;
 
-    // FIXME: assert old values are bad, do something with refcount
+    // 1 ref for atomically->allVersions, 1 ref returned for rootMatch->atomicallyVersions.
+    atomic_init(&atomicallyVersion->rc, 2);
 
     atomicallyVersion->number = atomically->nextNumber++;
     // An AtomicallyVersion starts unconverged (inflightCount > 0).
@@ -1191,8 +1238,9 @@ static void dbAtomicallyReapAllVersions(Db* db, Atomically* atomically,
             (now == 0 || (x->version->inflightCount == 0 &&
                           removedAt != 0 && now - removedAt > atomically->timeout))) {
             // Old version - clear and free it
-            Match* rootMatch = x->version->rootMatch;
-            x->version->rootMatch = NULL;
+            AtomicallyVersion* version = x->version;
+            Match* rootMatch = version->rootMatch;
+            version->rootMatch = NULL;
             if (rootMatch != NULL) {
                 atomic_store(&rootMatch->pinnedAtomicallyVersion, NULL);
                 if (atomic_exchange(&rootMatch->parentWasRemoved, false)) {
@@ -1201,6 +1249,7 @@ static void dbAtomicallyReapAllVersions(Db* db, Atomically* atomically,
                 matchRelease(db, rootMatch);
             }
             free(x);
+            atomicallyVersionRelease(version);
         } else {
             // Keep this version - add to new list
             x->next = newList;
@@ -1279,7 +1328,7 @@ void dbAtomicallyVersionInflightIncr(AtomicallyVersion* atomicallyVersion) {
 void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* atomicallyVersion) {
     if (--atomicallyVersion->inflightCount == 0 && !atomic_exchange(&atomicallyVersion->hasConverged, true)) {
         Atomically* atomically = atomicallyVersion->atomically;
-        atomically->latestConvergedVersion = atomicallyVersion;
+        atomic_store(&atomically->latestConvergedNumber, atomicallyVersion->number);
         dbAtomicallyReapAllVersions(db, atomically, atomicallyVersion, 0);
     }
     /* printf("dbAtomicallyVersionInflightDecr %p -> %d\n", */
@@ -1509,7 +1558,6 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
              !atomic_compare_exchange_weak(&db->clauseToStatementRef,
                                            &oldClauseToStatementRef,
                                            newClauseToStatementRef));
-    epochEnd();
 
     Statement* newStmt = statementAcquire(db, ref);
     assert(newStmt != NULL);
@@ -1522,6 +1570,13 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
         pthread_mutex_unlock(&parentMatch->childStatementsMutex);
         matchRelease(db, parentMatch);
     }
+
+    // Still inside the epoch, so oldClauseToStatementRef remains valid
+    // and immutable for reaction discovery.
+    if (db->onInsert != NULL) {
+        db->onInsert(ref, oldClauseToStatementRef);
+    }
+    epochEnd();
 
     setReusedStatementRef(STATEMENT_REF_NULL);
     return newStmt;
@@ -1582,6 +1637,7 @@ Match* dbInsertMatch(Db* db, int nParents, StatementRef parents[],
                 }
                 if (!present) {
                     versions[count++] = version;
+                    atomicallyVersionRetain(version);
                     dbAtomicallyVersionInflightIncr(version);
                 }
             }
@@ -1759,4 +1815,17 @@ Statement* dbHoldStatement(Db* db,
         clauseFree(clause);
         return NULL;
     }
+}
+
+bool dbHoldHasQueuedReactions(Db* db, const char* key) {
+    mutexLock(&db->holdsMutex);
+    Hold* hold = shgetp_null(db->holds, key);
+    StatementRef ref = hold != NULL ? hold->statement : STATEMENT_REF_NULL;
+    mutexUnlock(&db->holdsMutex);
+
+    Statement* stmt = statementAcquire(db, ref);
+    if (stmt == NULL) { return false; }
+    bool hasQueued = atomic_load(&stmt->queuedReactions) > 0;
+    statementRelease(db, stmt);
+    return hasQueued;
 }

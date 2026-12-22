@@ -10,23 +10,19 @@ When when /rect/ points /direction/ at /someone/ /lambda/ with environment /e/ {
 
 When the quad library is /quadLib/ &\
      the pose library is /poseLib/ &\
-     the quad changer is /quadChange/ &\
      display /disp/ has width /displayWidth/ height /displayHeight/ &\
      display /disp/ has intrinsics /displayIntrinsics/ &\
      /someone/ wishes /rect/ points /direction/ with length /l/ {
 
-When $rect has quad /quad/ {
-
+When $rect has quad /quad/ in space "display $disp" {
     package require linalg
     namespace import \
         ::math::linearalgebra::add \
         ::math::linearalgebra::sub \
         ::math::linearalgebra::scale
 
-    fn quadChange
     set scale $l
 
-    set quad [quadChange $quad "display $disp"]
     lassign [$quadLib vertices $quad] topLeft topRight bottomRight bottomLeft
     if {$direction eq "up"} {
         set topCenter [scale 0.5 [add $topLeft $topRight]]
@@ -81,10 +77,10 @@ When $rect has quad /quad/ {
                 $displayWidth $displayHeight \
                 $to]
 
-    When /target/ has quad /q2/ {
+    When /target/ has quad /q2/ in space "display $disp" {
         if {$target eq $rect} { return }
 
-        set displayVertices [lmap v [$quadLib vertices [quadChange $q2 "display $disp"]] {
+        set displayVertices [lmap v [$quadLib vertices $q2] {
             $poseLib project $displayIntrinsics \
                 $displayWidth $displayHeight $v
         }]
@@ -94,7 +90,7 @@ When $rect has quad /quad/ {
             Claim -keep 50ms $rect points $direction with length $l at $target
 
             set color green
-            Hold! -keep 16ms -key [list $rect pointer] {
+            Hold! -keep 16ms -key [list $rect $direction $disp pointer] {
                 Wish to draw a line onto $disp with \
                     points [list $from $to] width 4 \
                     color $color
@@ -106,7 +102,7 @@ When $rect has quad /quad/ {
     }
 
     When /nobody/ claims $rect points /anything/ at /anything/ {
-        Hold! -keep 16ms -key [list $rect pointer] {
+        Hold! -keep 16ms -key [list $rect $direction $disp pointer] {
             Wish to draw a line onto $disp with \
                 points [list $from $to] width 4 \
                 color $color
@@ -118,7 +114,7 @@ When $rect has quad /quad/ {
 }
 
 On unmatch {
-    Hold! -key [list $rect pointer] {}
+    Hold! -key [list $rect $direction $disp pointer] {}
 }
 
 }

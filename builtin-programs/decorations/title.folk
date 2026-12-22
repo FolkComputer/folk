@@ -11,12 +11,9 @@ When /thing/ has quad /quad/ {
 
 When the quad library is /quadLib/ &\
      the pose library is /poseLib/ &\
-     the quad changer is /quadChange/ &\
      display /disp/ has width /displayWidth/ height /displayHeight/ &\
      display /disp/ has intrinsics /displayIntrinsics/ &\
      /thing/ has a quad {
-
-    fn quadChange
 
     foreach {label edge textAnchor} {
         titled         top    bottom
@@ -28,7 +25,8 @@ When the quad library is /quadLib/ &\
             set text [join [lmap result $results {dict get $result text}] "\n"]
             if {$text eq ""} { return }
 
-            When -atomicallyWithKey [list $thing quad $label] $thing has quad /q/ {
+            When -atomicallyWithKey [list title $thing $label $disp] \
+                 $thing has quad /q/ in space "display $disp" {
                 package require linalg
                 namespace import \
                     ::math::linearalgebra::add \
@@ -36,7 +34,7 @@ When the quad library is /quadLib/ &\
                     ::math::linearalgebra::scale \
                     ::math::linearalgebra::unitLengthVector
 
-                lassign [$quadLib vertices [quadChange $q "display $disp"]] \
+                lassign [$quadLib vertices $q] \
                     topLeft topRight bottomRight bottomLeft
 
                 switch $edge {
