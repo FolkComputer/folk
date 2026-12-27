@@ -7,8 +7,6 @@ When /editor/ is an editor with /...options/ &\
      editor /editor/ has viewport size /vpSize/ &\
      editor /editor/ has selected program /program/ &\
      editor /editor/ on program /program/ has font options with /...fontOptions/ {
-    if {![info exists options]} return
-
     lassign $vpPos vpX vpY
     lassign $vpSize vpWidth vpHeight
 
