@@ -152,9 +152,6 @@ When the image library is /imageLib/ &\
      /someone/ wishes /p/ displays image /impath/ with /...options/ &\
      /p/ has resolved geometry /geom/ {
 
-    # HACK: because we match partially
-    if {![info exists options]} { return }
-
     fn loadImage
     try {
         set im [loadImage $impath 0]

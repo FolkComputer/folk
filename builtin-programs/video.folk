@@ -45,10 +45,6 @@ When /someone/ wishes /p/ plays video /path/ {
 }
 
 When /someone/ wishes /p/ plays video /path/ with /...options/ {
-    # HACK: the short wish above matches this too, with no options
-    # (same as in draw/image.folk).
-    if {![info exists options]} { return }
-
     # Moving or resizing a video changes its options, which rematches
     # this When. The video itself is wished for separately (and kept
     # for a moment), so that it plays on through that.

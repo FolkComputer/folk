@@ -471,11 +471,6 @@ When the GPU library is /gpuLib/ &\
         Wish $p has a canvas with width 1024 height 1024 settle 3ms
     }
     When /someone/ wishes /p/ has a canvas with /...options/ {
-        if {![info exists options]} {
-            # HACK: this matches even if the options aren't
-            # there. just return early
-            return
-        }
         set pCanvas [list $p canvas]
         # -keep is to deduplicate canvases and reduce canvas churn.
         Wish -keep 100ms the GPU creates canvas $pCanvas with {*}$options

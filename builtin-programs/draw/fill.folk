@@ -72,10 +72,12 @@ When the color map is /colorMap/ {
                 with instances $instances layer $layer
         }
 
+    When /someone/ wishes /page/ is filled {
+        Wish $page is filled with color white
+    }
+
     When /someone/ wishes /page/ is filled with /...options/ &\
         /page/ has resolved geometry /geom/ {
-            set fillOpts [list]
-            if {[info exists options]} { set fillOpts $options } else { set fillOpts {color white} }
             dict with geom {
                 set points [list [list 0 0] \
                     [list $width 0] \
@@ -83,7 +85,7 @@ When the color map is /colorMap/ {
                     [list 0 $height]]
             }
 
-            Wish to draw a polygon onto $page with points $points {*}$fillOpts
+            Wish to draw a polygon onto $page with points $points {*}$options
         }
 
     When /someone/ wishes /thing/ is filled /color/ {
@@ -91,7 +93,6 @@ When the color map is /colorMap/ {
     }
 
     When /someone/ wishes /thing/ is filled /color/ with /...options/ {
-        if {![info exists options]} { set options [list] }
         Wish $thing is filled with color $color {*}$options
     }
 }

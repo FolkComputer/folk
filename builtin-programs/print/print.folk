@@ -348,9 +348,7 @@ Subscribe: print program /id/ with /...options/ {
 
 }
 
-Subscribe: print pdf /pdfPath/ with /...options/ {
-    if {![info exists options]} { set options {} }
-
+fn printPdf {pdfPath options} {
     set args [list]
 
     if {![dict exists $options printer]} {
@@ -374,4 +372,12 @@ Subscribe: print pdf /pdfPath/ with /...options/ {
     }
 
     exec lpr {*}$args $pdfPath
+}
+
+Subscribe: print pdf /pdfPath/ {
+    printPdf $pdfPath {}
+}
+
+Subscribe: print pdf /pdfPath/ with /...options/ {
+    printPdf $pdfPath $options
 }
