@@ -23,7 +23,7 @@ void clauseFree(Clause* c);
 void clauseFreeBorrowed(Clause* c);
 
 // Caller must free the string.
-char* clauseToString(Clause* c);
+char* clauseToString(const Clause* c);
 
 bool clauseIsEqual(Clause* a, Clause* b);
 

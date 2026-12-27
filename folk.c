@@ -1,3 +1,4 @@
+#include "trie.h"
 #define _GNU_SOURCE
 #include <unistd.h>
 #include <stdlib.h>
@@ -105,44 +106,134 @@ typedef struct Environment {
     EnvironmentBinding bindings[];
 } Environment;
 
+static void setBindingName(EnvironmentBinding* binding, const char* name) {
+    size_t len = strlen(name);
+    assert(len <= sizeof(binding->name) - 1); // Need room for null terminator.
+    memcpy(binding->name, name, len);
+    binding->name[len] = '\0';
+}
+
+static void environmentFree(Jim_Interp* interp, Environment* env) {
+    for (int i = 0; i < env->nBindings; i++) {
+        Jim_FreeNewObj(interp, env->bindings[i].value);
+    }
+    free(env);
+}
+
+typedef enum {
+    UNIFY_MATCH,
+    UNIFY_NO_MATCH,
+    // Returned if literal terms don't match between `pattern`
+    // and `statement`.
+    UNIFY_INVALID,
+} UnifyResult;
+
+// `env` must have `pattern->nTerms` entries. Caller is responsible for managing
+// `env`'s lifetime, including cleanup on failure.
+static UnifyResult clauseUnifyImpl(Jim_Interp *interp, Environment* env,
+                                   Term* const* pattern, size_t nPattern,
+                                   Term* const* statement, size_t nStatement,
+                                   bool allowRestBinding) {
+    for (int i = 0; i < nPattern; i++) {
+        char patternVar[100] = {0};
+        if (trieScanVariable(pattern[i], patternVar, sizeof(patternVar))) {
+            if (patternVar[0] == '.' && patternVar[1] == '.' && patternVar[2] == '.') {
+                if (!allowRestBinding) return UNIFY_NO_MATCH;
+
+                // We found a /...rest/, so we'll 1. Unify the pattern and
+                // statement suffixes, and 2. Capture everything else.
+
+                // Get the name of the variable following the "...".
+                const char* name = patternVar + 3;
+                // Suffix is the part after the /...rest/ term.
+                int suffixLen = nPattern - (i + 1);
+                if (nStatement < i + suffixLen) return UNIFY_NO_MATCH; // Statement is too short.
+
+                Term* const* patternSuffix = &pattern[i + 1];
+                Term* const* statementSuffix = &statement[nStatement - suffixLen];
+                UnifyResult retcode = clauseUnifyImpl(
+                    interp, env,
+                    patternSuffix, suffixLen,
+                    statementSuffix, suffixLen,
+                    false
+                );
+                if (retcode != UNIFY_MATCH) return retcode;
+
+                // Now we'll capture everything that was left over.
+                if (!trieVariableNameIsNonCapturing(name)) {
+                    // Not `i + 1`, since we capture whatever is at the
+                    // same position as `/...rest/` on the statement side.
+                    int middleLen = nStatement - i - suffixLen;
+                    EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                    setBindingName(binding, name);
+                    binding->value = middleLen > 0
+                        ? termsToJimObj(interp, middleLen, &statement[i])
+                        : Jim_NewListObj(interp, NULL, 0);
+                }
+                // We matched the prefix, suffix, and captured everything
+                // in-between.
+                return UNIFY_MATCH;
+            } else {
+                if (i >= nStatement) {
+                    // Nothing more to bind to in the statement term.
+                    return UNIFY_NO_MATCH;
+                }
+
+                if (!trieVariableNameIsNonCapturing(patternVar)) { // Don't capture /anything/, etc
+                    EnvironmentBinding* binding = &env->bindings[env->nBindings++];
+                    setBindingName(binding, patternVar);
+                    binding->value = termToJimObj(interp, statement[i]);
+                }
+            }
+        } else if (!(i < nStatement && termEq(pattern[i], statement[i]))) {
+            return UNIFY_INVALID;
+        }
+    }
+
+    // Lengths must match exactly, because if we got to this point,
+    // it means there was no /...rest/ binding.
+    if (nStatement == nPattern) {
+        return UNIFY_MATCH;
+    } else {
+        return UNIFY_NO_MATCH;
+    }
+}
+
 // This function lives in folk.c and not trie.c (where most
 // Clause/matching logic lives) because it operates at the Tcl level,
 // building up a mapping of strings to Tcl objects. Caller must free
 // the returned Environment*.
-Environment* clauseUnify(Jim_Interp* interp, Clause* a, Clause* b) {
-    Environment* env = malloc(sizeof(Environment) + sizeof(EnvironmentBinding)*a->nTerms);
+Environment* clauseUnify(Jim_Interp* interp,
+                         const Clause* pattern,
+                         const Clause* statement) {
+    Environment* env = malloc(sizeof(Environment) +
+                              sizeof(EnvironmentBinding)*pattern->nTerms);
     env->nBindings = 0;
 
-    for (int i = 0; i < a->nTerms && i < b->nTerms; i++) {
-        char aVarName[100] = {0}; char bVarName[100] = {0};
-        if (trieScanVariable(a->terms[i], aVarName, sizeof(aVarName))) {
-            if (aVarName[0] == '.' && aVarName[1] == '.' && aVarName[2] == '.') {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, aVarName + 3, sizeof(binding->name) - 3);
-                binding->value = termsToJimObj(interp, b->nTerms - i, &b->terms[i]);
-            } else if (!trieVariableNameIsNonCapturing(aVarName)) {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, aVarName, sizeof(binding->name));
-                binding->value = termToJimObj(interp, b->terms[i]);
-            }
-        } else if (trieScanVariable(b->terms[i], bVarName, sizeof(bVarName))) {
-            if (bVarName[0] == '.' && bVarName[1] == '.' && bVarName[2] == '.') {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, bVarName + 3, sizeof(binding->name) - 3);
-                binding->value = termsToJimObj(interp, a->nTerms - i, &a->terms[i]);
-            } else if (!trieVariableNameIsNonCapturing(bVarName)) {
-                EnvironmentBinding* binding = &env->bindings[env->nBindings++];
-                memcpy(binding->name, bVarName, sizeof(binding->name));
-                binding->value = termToJimObj(interp, a->terms[i]);
-            }
-        } else if (!termEq(a->terms[i], b->terms[i])) {
-            free(env);
+    UnifyResult retcode = clauseUnifyImpl(
+        interp, env,
+        pattern->terms, pattern->nTerms,
+        statement->terms, statement->nTerms,
+        true
+    );
+    switch (retcode) {
+        case UNIFY_MATCH:
+            return env;
+        case UNIFY_NO_MATCH:
+            environmentFree(interp, env);
+            return NULL;
+        case UNIFY_INVALID: {
+            char* patternStr = clauseToString(pattern);
+            char* statementStr = clauseToString(statement);
             fprintf(stderr, "clauseUnify: Warning: Unification of (%s) (%s) failed.\n",
-                    clauseToString(a), clauseToString(b));
+                    patternStr, statementStr);
+            free(patternStr);
+            free(statementStr);
+
+            environmentFree(interp, env);
             return NULL;
         }
     }
-    return env;
 }
 
 // Assert! the time is 3
@@ -818,20 +909,17 @@ static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
         Environment* env = clauseUnify(interp, bodyPattern, toUnifyWith);
         if (env == NULL) {
             // Unification failed.
-            Jim_DecrRefCount(interp, bodyObj);
-            Jim_DecrRefCount(interp, envStackObj);
+            Jim_FreeNewObj(interp, bodyObj);
+            Jim_FreeNewObj(interp, envStackObj);
             return JIM_OK;
         }
 
         if (env->nBindings > 50) {
             fprintf(stderr, "runBlock: Too many bindings in env: %d\n",
                     env->nBindings);
-            Jim_DecrRefCount(interp, bodyObj);
-            Jim_DecrRefCount(interp, envStackObj);
-            for (int i = 0; i < env->nBindings; i++) {
-                Jim_DecrRefCount(interp, env->bindings[i].value);
-            }
-            free(env);
+            Jim_FreeNewObj(interp, bodyObj);
+            Jim_FreeNewObj(interp, envStackObj);
+            environmentFree(interp, env);
             return JIM_ERR;
         }
 
@@ -964,7 +1052,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         for (int i = 0; i < nFrames - 1; i++) {
             Jim_ListAppendElement(interp, lexicalEnv, Jim_ListGetIndex(interp, envStackObj, i));
         }
-        Jim_DecrRefCount(interp, envStackObj);
+        Jim_FreeNewObj(interp, envStackObj);
         envStackObj = lexicalEnv;
     }
 
@@ -983,7 +1071,7 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
     dbInflightDecr(db, stmt);
 
     if (match == NULL) {
-        Jim_DecrRefCount(interp, envStackObj);
+        Jim_FreeNewObj(interp, envStackObj);
         statementRelease(db, when);
         if (stmt != NULL) {
             statementRelease(db, stmt);
