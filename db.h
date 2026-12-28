@@ -77,6 +77,8 @@ char* statementSourceFileName(Statement* stmt);
 int statementSourceLineNumber(Statement* stmt);
 
 int statementIncompleteChildMatchesCount(Db* db, Statement* stmt);
+void statementQueuedReactionsIncr(Statement* stmt);
+void statementQueuedReactionsDecr(Statement* stmt);
 
 void statementAddDestructor(Statement* stmt, Destructor* d);
 
@@ -125,6 +127,11 @@ typedef struct ResultSet {
 //
 // Caller must free the returned ResultSet*.
 ResultSet* dbQuery(Db* db, Clause* pattern);
+// Query an already-pinned immutable trie snapshot (caller must be in an epoch).
+ResultSet* dbQueryTrie(const Trie* trie, Clause* pattern);
+
+typedef void (*DbOnInsertFn)(StatementRef ref, const Trie* prevTrie);
+void dbSetOnInsertCallback(Db* db, DbOnInsertFn onInsert);
 
 // Resolve the key before taking parent locks. Copies key if needed; the
 // returned arena is owned by the DB and is never freed.
@@ -203,5 +210,6 @@ Statement* dbHoldStatement(Db* db,
                            const char* sourceFileName, int sourceLineNumber,
                            Destructor* destructor, Match* inheritDestructorsFromMatch,
                            StatementRef* outOldStatement);
+bool dbHoldHasQueuedReactions(Db* db, const char* key);
 
 #endif

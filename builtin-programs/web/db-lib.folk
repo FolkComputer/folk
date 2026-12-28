@@ -202,10 +202,7 @@ Claim the db library is [apply {{} {
             }
 
             // Get latest converged version info
-            int latestConvergedNumber = -1;
-            if (atomically->latestConvergedVersion != NULL) {
-                latestConvergedNumber = atomically->latestConvergedVersion->number;
-            }
+            int latestConvergedNumber = atomically->latestConvergedNumber;
 
             Jim_Obj* atomicallyObjv[] = {
                 Jim_NewStringObj(interp, atomically->key, -1),

@@ -4,22 +4,15 @@
 
 When the image library is /imageLib/ &\
      the quad library is /quadLib/ &\
-     the pose library is /poseLib/ &\
-     the quad changer is /quadChange/ {
-    fn cameraSliceGeometry {frame q cam cameraIntrinsics} {
-        fn quadChange
-
+     the pose library is /poseLib/ {
+    fn cameraSliceGeometry {fWidth fHeight q cameraIntrinsics} {
         package require linalg
         namespace import \
             ::math::linearalgebra::sub \
             ::math::linearalgebra::norm \
 
-        set fWidth [$imageLib Image_width $frame]
-        set fHeight [$imageLib Image_height $frame]
-        # Convert quad to camera coordinates
         tracy zoneBegin
-        tracy zoneName "quadChange"
-        set q [quadChange $q $cam]
+        tracy zoneName "projectQuad"
         set vertices [lmap v [$quadLib vertices $q] {
             $poseLib project $cameraIntrinsics \
                 $fWidth $fHeight $v
@@ -52,31 +45,37 @@ When the image library is /imageLib/ &\
     }
 
     When /someone/ wishes /p/ has camera slice &\
+         camera /cam/ has width /fWidth/ height /fHeight/ &\
          camera /cam/ has intrinsics /cameraIntrinsics/ &\
-         camera /cam/ has frame /frame/ at timestamp /timestamp/ &\
-         /p/ has quad /q/ {
-        lassign [cameraSliceGeometry $frame $q $cam $cameraIntrinsics] vertices width aspect
+         /p/ has quad /q/ in space /cam/ {
+
+        lassign [cameraSliceGeometry $fWidth $fHeight $q $cameraIntrinsics] vertices width aspect
         Wish $p has camera slice with width $width
-        When $p has camera slice /slice/ with width $width {
+        When -atomicallyWithKey [list camera-slice-default $p] \
+             $p has camera slice /slice/ with width $width {
             Claim $p has camera slice $slice
         }
     }
 
     When /someone/ wishes /p/ has camera slice with width /width/ &\
          camera /cam/ has intrinsics /cameraIntrinsics/ &\
-         camera /cam/ has frame /frame/ at timestamp /timestamp/ &\
-         /p/ has quad /q/ {
+         /p/ has quad /q/ in space /cam/ {
+
         if {![string is integer -strict $width] || $width <= 0} {
             error "camera slice width must be a positive integer: $width"
         }
-        lassign [cameraSliceGeometry $frame $q $cam $cameraIntrinsics] vertices defaultWidth aspect
-        set height [expr {int($width * $aspect)}]
-        tracy zoneBegin
-        tracy zoneName "warpQuad"
-        set slice [$imageLib warpQuad $frame $vertices $width $height]
-        tracy zoneEnd
-        Claim $p has camera slice $slice with width $width \
-            -destructor [list $imageLib imageFree $slice]
+        When -nonatomically camera $cam has frame /frame/ at timestamp /timestamp/ {
+            set fWidth [$imageLib Image_width $frame]
+            set fHeight [$imageLib Image_height $frame]
+            lassign [cameraSliceGeometry $fWidth $fHeight $q $cameraIntrinsics] vertices defaultWidth aspect
+            set height [expr {int($width * $aspect)}]
+            tracy zoneBegin
+            tracy zoneName "warpQuad"
+            set slice [$imageLib warpQuad $frame $vertices $width $height]
+            tracy zoneEnd
+            Claim $p has camera slice $slice with width $width \
+                -destructor [list $imageLib imageFree $slice]
+        }
     }
 }
 

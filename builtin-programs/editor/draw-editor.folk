@@ -1,12 +1,14 @@
 When the editor utils library is /utils/ {
 
 # Draw text and cursor
-When /editor/ is an editor with /...anything/ &\
+When /editor/ is an editor with /...options/ &\
      editor /editor/ has margin /margin/ &\
      editor /editor/ has viewport position /vpPos/ &\
      editor /editor/ has viewport size /vpSize/ &\
      editor /editor/ has selected program /program/ &\
      editor /editor/ on program /program/ has font options with /...fontOptions/ {
+    if {![info exists options]} return
+
     lassign $vpPos vpX vpY
     lassign $vpSize vpWidth vpHeight
 
@@ -25,7 +27,7 @@ When /editor/ is an editor with /...anything/ &\
 
     # Editor gold dashed outline.
     When $editor has resolved geometry /geom/ &\
-         the clock time is /t/ {
+         -atomicallyWithKey [list outline $editor] the clock time is /t/ {
         Wish to draw a dashed line onto $editor with points \
             [list [list 0 0] \
                  [list $geom(width) 0] \

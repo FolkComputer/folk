@@ -131,11 +131,13 @@ fn gpuInit {useGlfw} {
         VkQueue computeQueue;
 
         pthread_mutex_t displaySurfaceMutex;
+        bool supportsDisplay;
     }
     defineVulkanHandleType $gpuc VkPhysicalDevice
     defineVulkanHandleType $gpuc VkDevice
     $gpuc proc getPhysicalDevice {} VkPhysicalDevice { return physicalDevice; }
     $gpuc proc getDevice {} VkDevice { return device; }
+    $gpuc proc getSupportsDisplay {} bool { return supportsDisplay; }
 
     $gpuc proc init {bool useGlfw} void {
         $[vktry volkInitialize()]
@@ -157,6 +159,7 @@ fn gpuInit {useGlfw} {
             */
 
             $[if {$macos} {subst -nocommands {
+                supportsDisplay = false;
                 const char* enabledExtensions[] = {
                     VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
                     VK_KHR_SURFACE_EXTENSION_NAME,
@@ -166,9 +169,11 @@ fn gpuInit {useGlfw} {
                 createInfo.enabledExtensionCount = sizeof(enabledExtensions)/sizeof(enabledExtensions[0]);
 
             }} elseif {$useGlfw} {subst -nocommands {
+                supportsDisplay = false;
                 const char** enabledExtensions = glfwGetRequiredInstanceExtensions(&createInfo.enabledExtensionCount);
 
             }} else {subst -nocommands {
+                supportsDisplay = true;
                 const char* enabledExtensions[] = {
                     // 2 extensions for non-X11/Wayland display
                     VK_KHR_SURFACE_EXTENSION_NAME,
@@ -374,13 +379,9 @@ if {$::tcl_platform(os) eq "darwin"} {
     return
 }
 
-When $::thisNode has had displays enumerated {
-    # so we know that there isn't an extant Vulkan instance already.
-
-    When /nobody/ wishes $::thisNode uses display "glfw" with /...any/ {
-        gpuInit false
-    }
-    When /someone/ wishes $::thisNode uses display "glfw" with /...any/ {
-        gpuInit true
-    }
+When /nobody/ wishes $::thisNode uses display "glfw" with /...any/ {
+    gpuInit false
+}
+When /someone/ wishes $::thisNode uses display "glfw" with /...any/ {
+    gpuInit true
 }

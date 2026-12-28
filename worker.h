@@ -103,5 +103,6 @@ void traceItem(char* buf, size_t bufsz, WorkQueueItem item);
 // each worker.
 void interpBoot(void);
 void runWorkItem(WorkQueueItem item);
+bool discardIfDeadRunWhen(WorkQueueItem item);
 
 #endif

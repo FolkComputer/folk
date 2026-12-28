@@ -403,21 +403,49 @@ When camera /camera/ to display /display/ has extrinsics /extrinsics/ {
 
     Claim the changer from space $camera to space "display $display" is \
         [list apply [list {R t v} {
-            add [matmul $R $v] $t
+            package require linalg
+            ::math::linearalgebra::add [::math::linearalgebra::matmul $R $v] $t
         }] $R $t]
 
     Claim the changer from space "display $display" to space $camera is \
         [list apply [list {Rt t v} {
-            add [matmul $Rt [sub $v $t]] $v
+            package require linalg
+            ::math::linearalgebra::add [::math::linearalgebra::matmul $Rt [::math::linearalgebra::sub $v $t]] $v
         }] [math::linearalgebra::transpose $R] $t]
 }
 
+When /x/ has quad /q/ {
+    Claim $x has quad $q in space [$quadLib space $q]
+}
+When tag /id/ has quad /q/ {
+    Claim tag $id has quad $q in space [$quadLib space $q]
+}
 
-When tag /tag/ has detection /any/ on camera /any/ at timestamp /timestamp/ {
+When the changer from space /srcSpace/ to space /targetSpace/ is /changer/ {
+    if {$srcSpace eq $targetSpace} { return }
+
+    When /x/ has quad /q/ {
+        if {[$quadLib space $q] ne $srcSpace} { return }
+        set q2 [$quadLib create $targetSpace [lmap v [$quadLib vertices $q] {
+            {*}$changer $v
+        }]]
+        Claim $x has quad $q2 in space $targetSpace
+    }
+    When tag /id/ has quad /q/ {
+        if {[$quadLib space $q] ne $srcSpace} { return }
+        set q2 [$quadLib create $targetSpace [lmap v [$quadLib vertices $q] {
+            {*}$changer $v
+        }]]
+        Claim tag $id has quad $q2 in space $targetSpace
+    }
+}
+
+
+When tag /tag/ is present on camera /camera/ {
     # Setting aside this tag space (48600 to 48713) for calibration.
     if {!($tag >= 0 && $tag < 48600)} { return }
 
-    Wish -keep 100ms $tag has resolved geometry
+    Wish $tag has resolved geometry
 }
 
 When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
@@ -428,8 +456,11 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     set unfreezeThresholdSq [expr {$unfreezeThreshold * $unfreezeThreshold}]
     set unfreezeLength 0.3 ;# in seconds
 
-    When tag /tag/ has detection /det/ on camera $camera at timestamp /timestamp/ &\
-         /tag/ has resolved geometry /geom/ {
+    When /tag/ has resolved geometry /geom/ {
+    # Maintain a convergence-tracking zone around each tag, so the tag
+    # (its downstream statements) doesn't blink out until the next
+    # detection is fully converged.
+    When -atomically tag $tag has detection /det/ on camera $camera at timestamp /timestamp/ {
 
         package require linalg
         namespace import \
@@ -521,6 +552,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
 
         Claim tag $tag has quad $quad
     }
+    }
 }
 
 
@@ -535,12 +567,9 @@ When /tag/ has resolved geometry /geom/ &\
     Claim $tag has quad $pageQuad
 }
 
-When the quad changer is /quadChange/ &\
-     display /disp/ has width /displayWidth/ height /displayHeight/ &\
+When display /disp/ has width /displayWidth/ height /displayHeight/ &\
      display /disp/ has intrinsics /displayIntrinsics/ &\
      /tag/ has canvas /writableTextureId/ with /...wiOptions/ {
-
-    fn quadChange
 
     # Composite each quad's canvas onto the screen based on
     # its quad.
@@ -549,8 +578,8 @@ When the quad changer is /quadChange/ &\
         [list 0 [expr {2.0/$displayHeight}] -1] \
         [list 0 0 1]]
 
-    When -atomically $tag has quad /quad/ {
-        lassign [lmap v [$quadLib vertices [quadChange $quad "display $disp"]] {
+    When -atomically $tag has quad /quad/ in space "display $disp" {
+        lassign [lmap v [$quadLib vertices $quad] {
             $poseLib project $displayIntrinsics \
                 $displayWidth $displayHeight $v
         }] a b c d

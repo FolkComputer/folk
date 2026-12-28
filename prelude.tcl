@@ -599,24 +599,19 @@ proc When {args} {
     }
 
     if {$atomicallyVersion eq "default"} {
-        set inheritAtomicallyVersion [__currentAtomicallyVersion]
-        if {$inheritAtomicallyVersion eq {}} {
-            # HACK: Default atomically on certain patterns:
-            set ampersand [lsearch -exact $pattern &]
-            set firstPattern [lrange $pattern 0 [expr {$ampersand < 0 ? [llength $pattern]-1 : $ampersand-1}]]
-            if {([lrange $firstPattern 1 end-1] eq {has camera slice} ||
-                 ([llength $firstPattern] == 8 &&
-                  [lrange $firstPattern 1 3] eq {has camera slice} &&
-                  [lrange $firstPattern 5 6] eq {with width}) ||
-                 [lrange $firstPattern 0 end-1] eq {the clock time is})} {
+        # HACK: Default atomically on certain patterns:
+        set ampersand [lsearch -exact $pattern &]
+        set firstPattern [lrange $pattern 0 [expr {$ampersand < 0 ? [llength $pattern]-1 : $ampersand-1}]]
+        if {([lrange $firstPattern 1 end-1] eq {has camera slice} ||
+             ([llength $firstPattern] == 8 &&
+              [lrange $firstPattern 1 3] eq {has camera slice} &&
+              [lrange $firstPattern 5 6] eq {with width}) ||
+             [lrange $firstPattern 0 end-1] eq {the clock time is})} {
 
-                set key [list [uplevel set this] $sourceInfo $pattern]
-                set atomicallyVersion [list "fresh" $key]
-            } else {
-                set atomicallyVersion {}
-            }
+            set key [list [uplevel set this] $sourceInfo $pattern]
+            set atomicallyVersion [list "fresh" $key]
         } else {
-            set atomicallyVersion $inheritAtomicallyVersion
+            set atomicallyVersion [__currentAtomicallyVersion]
         }
     }
 

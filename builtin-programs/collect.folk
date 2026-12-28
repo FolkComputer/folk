@@ -260,7 +260,11 @@ $cc proc RunScheduledRecollects! {} void {
         if (collects[i].patternStr != NULL &&
             collects[i].collectAtTime <= now) {
 
-            if (Recollect_(Jim_NewStringObj(interp, collects[i].patternStr, -1), true)) {
+            Jim_Obj* patternObj = Jim_NewStringObj(interp, collects[i].patternStr, -1);
+            Jim_IncrRefCount(patternObj);
+            bool ok = Recollect_(patternObj, true);
+            Jim_DecrRefCount(interp, patternObj);
+            if (ok) {
                 free(collects[i].patternStr);
                 collects[i].patternStr = NULL;
                 collects[i].collectAtTime = 0;
