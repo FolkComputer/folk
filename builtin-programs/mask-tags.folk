@@ -10,7 +10,7 @@ When the quad library is /quadLib/ &\
             $poseLib project $projectorIntrinsics $projWidth $projHeight $v
         }] p0 p1 p2 p3
 
-        Wish -init -key [list mask-tag $id $proj] -keep 100ms to draw a quad onto $proj with \
+        Wish to draw a quad onto $proj with \
             p0 $p0 p1 $p1 p2 $p2 p3 $p3 \
             color black layer 100
     }

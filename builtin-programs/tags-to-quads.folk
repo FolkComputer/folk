@@ -457,101 +457,99 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     set unfreezeLength 0.3 ;# in seconds
 
     When /tag/ has resolved geometry /geom/ {
-    # Maintain a convergence-tracking zone around each tag, so the tag
-    # (its downstream statements) doesn't blink out until the next
-    # detection is fully converged.
-    When tag $tag has detection /det/ on camera $camera at timestamp /timestamp/ {
+        set poseKey [list tag pose $tag $camera]
+        set stabKey [list tag $tag stabilization]
 
-        package require linalg
-        namespace import \
-            ::math::linearalgebra::add \
-            ::math::linearalgebra::matmul
+        Claim -init -key $poseKey tag $tag has pose {} at timestamp 0
+        Claim -init -key $stabKey tag $tag is stabilized with state {}
+        On unmatch {
+            Claim -init -key $poseKey {}
+            Claim -init -key $stabKey {}
+        }
 
-        set tagSize [dict get $geom tagSize]
+        # Step tag pose, stabilization state, and derived quad atomically
+        # with Claim -next whenever a newer detection converges.
+        When -converged tag $tag has detection /det/ on camera $camera at timestamp /timestamp/ &\
+             tag $tag has pose /prevPose/ at timestamp /prevTimestamp/ &\
+             tag $tag is stabilized with state /prevStabState/ {
 
-        set prevResults [Query! tag $tag has pose /tagPose/ at timestamp /timestamp/]
-        if {[llength $prevResults] > 0} {
-            set latestResult [lindex [lsort -command {apply {{a b} {
-                expr { [dict get $b timestamp] < [dict get $a timestamp] }
-            }}} $prevResults] 0]
+            if {$timestamp <= $prevTimestamp} { return }
 
-            set prevTimestamp [dict get $latestResult timestamp]
+            package require linalg
+            namespace import \
+                ::math::linearalgebra::add \
+                ::math::linearalgebra::matmul
+
+            set tagSize [dict get $geom tagSize]
+
             # Consider previous tag pose if it's less than 200ms old:
-            if {$timestamp - $prevTimestamp < 0.2} {
-                set prevTagPose [dict get $latestResult tagPose]
-            }
-        }
-        if {![info exists prevTagPose]} {
-            set prevTagPose [$poseLib baseEstimateTagPose $cameraIntrinsics \
-                                 $cameraWidth $cameraHeight \
-                                 $tagSize [dict get $det p]]
-        }
-
-        set tagPose [$poseLib servoingEstimateTagPose $cameraIntrinsics \
-                         $cameraWidth $cameraHeight \
-                         $tagSize $prevTagPose \
-                         [dict get $det p]]
-
-        ## tag stabilization ##
-        # (can't use When here as it can't exfiltrate info). Is there a better way to do this?
-        set stabilizedMatches [Query! /someone/ wishes tag $tag is stabilized]
-        set isTagStabilized [expr {[llength $stabilizedMatches] > 0}]
-
-        if {$isTagStabilized} {
-            set stateResults [Query! tag $tag is stabilized with state /state/]
-            if {[llength $stateResults] > 0} {
-                set state [dict get [lindex $stateResults 0] state]
-                dict with state {
-                    set distSq [$poseLib poseDistSq $frozenPose $tagPose]
-
-                    if {$distSq > $unfreezeThresholdSq} {
-                        set frozenPose $tagPose
-                        # reset timestamp even if it's already unfrozen to keep it unfrozen
-                        set unfreezeTime $timestamp
-                        set frozen 0
-                    } elseif {!$frozen && $timestamp - $unfreezeTime > $unfreezeLength} {
-                        set frozenPose $tagPose
-                        set frozen 1
-                    }
-
-                    if {$frozen} {
-                        set tagPose $frozenPose
-                    }
-                }
+            if {$prevPose ne {} && $timestamp - $prevTimestamp < 0.2} {
+                set prevTagPose $prevPose
             } else {
-                # first time, so we'll init some stuff
-                # (starts unfrozen)
-                set state [dict create frozen 0 frozenPose $tagPose \
-                               unfreezeTime $timestamp]
+                set prevTagPose [$poseLib baseEstimateTagPose $cameraIntrinsics \
+                                     $cameraWidth $cameraHeight \
+                                     $tagSize [dict get $det p]]
             }
 
-            Claim -init -key [list tag $tag stabilization] \
-                tag $tag is stabilized with state $state
+            set tagPose [$poseLib servoingEstimateTagPose $cameraIntrinsics \
+                             $cameraWidth $cameraHeight \
+                             $tagSize $prevTagPose \
+                             [dict get $det p]]
+
+            ## tag stabilization ##
+            set stabilizedMatches [Query! /someone/ wishes tag $tag is stabilized]
+            set isTagStabilized [expr {[llength $stabilizedMatches] > 0}]
+
+            if {$isTagStabilized} {
+                if {$prevStabState ne {}} {
+                    set state $prevStabState
+                    dict with state {
+                        set distSq [$poseLib poseDistSq $frozenPose $tagPose]
+
+                        if {$distSq > $unfreezeThresholdSq} {
+                            set frozenPose $tagPose
+                            # reset timestamp even if it's already unfrozen to keep it unfrozen
+                            set unfreezeTime $timestamp
+                            set frozen 0
+                        } elseif {!$frozen && $timestamp - $unfreezeTime > $unfreezeLength} {
+                            set frozenPose $tagPose
+                            set frozen 1
+                        }
+
+                        if {$frozen} {
+                            set tagPose $frozenPose
+                        }
+                    }
+                } else {
+                    # first time, so we'll init some stuff (starts unfrozen)
+                    set state [dict create frozen 0 frozenPose $tagPose \
+                                   unfreezeTime $timestamp]
+                }
+
+                Claim -next -key $stabKey \
+                    tag $tag is stabilized with state $state
+            }
+
+            set r [expr {$tagSize / 2}]
+            # Vertex order needs to be clockwise to align with
+            # Vulkan. Top-left to bottom-left.
+            set vertices \
+                [list [list [- $r] [- $r] 0] \
+                     [list     $r  [- $r] 0] \
+                     [list     $r     $r  0] \
+                     [list  [- $r]    $r  0]]
+
+            set R [dict get $tagPose R]; set t [dict get $tagPose t]
+            set vertices [lmap v $vertices {
+                add [matmul $R $v] $t
+            }]
+            set quad [$quadLib create $camera $vertices]
+
+            Claim -next -key $poseKey \
+                tag $tag has pose $tagPose at timestamp $timestamp
+            Claim -next -key $poseKey \
+                tag $tag has quad $quad
         }
-
-        # Note that (for now) this pose statement is only imperatively
-        # queried (by future invocations of this same code), not
-        # reacted to. No need to give it a keep time.
-        Claim -init -key [list tag pose $tag] \
-            tag $tag has pose $tagPose at timestamp $timestamp
-
-        set r [expr {$tagSize / 2}]
-        # Vertex order needs to be clockwise to align with
-        # Vulkan. Top-left to bottom-left.
-        set vertices \
-            [list [list [- $r] [- $r] 0] \
-                 [list     $r  [- $r] 0] \
-                 [list     $r     $r  0] \
-                 [list  [- $r]    $r  0]]
-
-        set R [dict get $tagPose R]; set t [dict get $tagPose t]
-        set vertices [lmap v $vertices {
-            add [matmul $R $v] $t
-        }]
-        set quad [$quadLib create $camera $vertices]
-
-        Claim -init -key [list tag-quad $tag $camera] -keep 100ms tag $tag has quad $quad
-    }
     }
 }
 
@@ -584,8 +582,7 @@ When display /disp/ has width /displayWidth/ height /displayHeight/ &\
                 $displayWidth $displayHeight $v
         }] a b c d
 
-        Wish -init -key [list composite-canvas $tag $disp $writableTextureId] -keep 100ms \
-            the GPU draws pipeline "composite-canvas" with arguments \
+        Wish the GPU draws pipeline "composite-canvas" with arguments \
             [list [list $displayWidth $displayHeight] \
                  $displayToClip \
                  [dict get $wiOptions texture] $a $b $c $d] \

@@ -13,23 +13,17 @@ package require linalg
 Claim -init -key {calibration poses max} \
     the calibration poses max is 10
 
-# Save and clear setup's detection hold until the calibration request ends.
-When the db library is /dbLib/ &\
-     /someone/ wishes to calibrate camera /camera/ to display /display/ \
+# Save and clear setup's detection wish until the calibration request ends.
+When /someone/ wishes to calibrate camera /camera/ to display /display/ \
          using measurements /measurements/ {
     set setup builtin-programs/web/setup.folk
     set detectTagsKey "camera $camera detects tags"
-    set savedDetectTagsClause {}
-    foreach hold [$dbLib holds [__db]] {
-        lassign $hold key version ref clause
-        if {$key eq [list $setup {*}$detectTagsKey]} {
-            set savedDetectTagsClause [$dbLib clause [__db] $ref]
-            break
-        }
-    }
+    set hadDetectTags [expr {[llength [Query! /someone/ wishes camera $camera detects tags]] > 0}]
     Say -init -on $setup -key $detectTagsKey {}
     On unmatch {
-        Say -init -on $setup -key $detectTagsKey -- {*}$savedDetectTagsClause
+        if {$hadDetectTags} {
+            Wish -init -on $setup -key $detectTagsKey camera $camera detects tags
+        }
     }
 }
 
@@ -164,32 +158,21 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         Claim -init -key H_modelToDisplay {}
     }
 
-    When the calibration poses max is /calibrationPosesMax/ &\
+    When -converged the calibration poses max is /calibrationPosesMax/ &\
+         the calibration model-to-display homography is /H_modelToDisplay/ with /...modelToDisplayOpts/ &\
+         the calibration last-seen poses are /seenPoses/ &\
+         the calibration poses from camera $camera to display $display are /calibrationPoses/ &\
+         the calibration cycle time is /prevCycleTime/ &\
          -serially camera $camera has gray frame /frame/ at timestamp /frameTimestamp/ {
         if {$fixupCalibration ne {}} { set calibrationPosesMax 1 }
         if {[llength [Query! the calibration collection completed run $calibrationId with /poses/ at /timestamp/]]} { return }
-        # HACK: so we just lookup whatever is latest _right now_,
-        # instead of subscribing.
-        set calibrationStates \
-            [Query! the calibration model-to-display homography is /H_modelToDisplay/ with \
-                 /...modelToDisplayOpts/]
-        if {[llength $calibrationStates] == 0} {
-            return
-        }
-        # Sort in ascending order to find the newest (highest frameTimestamp) model.
-        set calibrationState [lindex [lsort -command [list apply {{a b} {
-            expr {[dict get $a modelToDisplayOpts frameTimestamp] <
-                  [dict get $b modelToDisplayOpts frameTimestamp]}
-        }}] $calibrationStates] end]
-        dict with calibrationState {}
 
         set model [dict get $modelToDisplayOpts model]
         set version [dict get $modelToDisplayOpts version]
         set modelFrameTimestamp [dict get $modelToDisplayOpts frameTimestamp]
         set modelTimestamp [dict get $modelToDisplayOpts modelTimestamp]
         if {$modelFrameTimestamp >= $frameTimestamp} {
-            # This is an old homography. This seems to only happen on
-            # slider manual size adjust.
+            # Already processed this frame (or slider reset is newer).
             return
         }
 
@@ -213,7 +196,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         if {$fixupCalibration ne {} && $version == -1} {
             Require! the calibration fixup initial homography maker is /makeInitialHomography/
             set H [{*}$makeInitialHomography $model $printedTags $fixupCalibration $cameraWidth $cameraHeight $displayWidth $displayHeight]
-            Claim -init -key H_modelToDisplay the calibration model-to-display homography is $H with \
+            Claim -next -key H_modelToDisplay the calibration model-to-display homography is $H with \
                 model [$modelLib updateModelVersion $baseModel 0] version 0 \
                 frameTimestamp $frameTimestamp modelTimestamp [expr {[clock milliseconds] / 1000.0}]
             return
@@ -317,13 +300,13 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
             }
         }
 
-        Claim -init -key H_modelToDisplay \
+        Claim -next -key H_modelToDisplay \
             the calibration model-to-display homography \
             is $nextH_modelToDisplay with \
             model $nextModel version $nextVersion \
             frameTimestamp $nextModelFrameTimestamp \
             modelTimestamp $nextModelTimestamp
-        Claim -init -key cycle-time \
+        Claim -next -key cycle-time \
             the calibration cycle time is \
             $($nextModelTimestamp - $modelTimestamp)
 
@@ -370,12 +353,11 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
                       rmse $poseRmse \
                       tags [dict merge $printedTags $projectedTags]]
 
-        Require! the calibration last-seen poses are /seenPoses/
         lappend seenPoses $pose
         if {[llength $seenPoses] > $SEEN_POSES_MAX} {
             set seenPoses [lreplace $seenPoses 0 0]
         }
-        Claim -init -key last-seen-poses \
+        Claim -next -key last-seen-poses \
             the calibration last-seen poses are $seenPoses
 
         # Next, we check if projected tag corners have been pretty
@@ -399,7 +381,6 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         # If the corners have _not_ moved a lot since last _saved_
         # calibration pose, this isn't different enough to be a good
         # calibration pose to save.
-        Require! the calibration poses from camera $camera to display $display are /calibrationPoses/
         if {[llength $calibrationPoses] > 0} {
             set prevCalibrationPose [lindex $calibrationPoses end]
             if {[$modelLib meanTagsDifference $pose(tags) $prevCalibrationPose(tags)] < 50} {
@@ -417,8 +398,6 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         # OK, let's save this calibration pose.
         lappend calibrationPoses $pose
         puts "calibrate: APPENDED CALIBRATION TO POSES ([llength $calibrationPoses] poses collected)"
-        Claim -init -on calibration -key [list poses $camera $display] \
-            the calibration poses from camera $camera to display $display are $calibrationPoses
 
         # If we have enough poses, then stop the calibration process
         # (retract the printed side length?) and do a calibration. :-)
@@ -427,7 +406,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
 
             # Backward compatibility: prevent legacy poses from doubling labels.
             Claim -init -save -on calibration -key poses {}
-            Claim -init -save -on calibration -key [list poses $camera $display] \
+            Claim -next -save -on calibration -key [list poses $camera $display] \
                 the calibration poses from camera $camera to display $display are $calibrationPoses
 
             if {$fixupCalibration eq {}} {
@@ -447,6 +426,9 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
             if {![llength [Query! /someone/ wishes to collect calibration pairs /pairs/ using measurements /m/ in session /session/]]} {
                 Say -init -on $this -key {start calibration} {}
             }
+        } else {
+            Claim -next -on calibration -key [list poses $camera $display] \
+                the calibration poses from camera $camera to display $display are $calibrationPoses
         }
     }
 }

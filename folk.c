@@ -247,8 +247,7 @@ typedef enum SayAtomicMode {
     SAY_ATOMIC_INHERIT = 0,
     SAY_ATOMIC_NONATOMIC = 1,
     SAY_ATOMIC_INIT = 2,
-    SAY_ATOMIC_INIT_RETAIN = 3,
-    SAY_ATOMIC_NEXT = 4
+    SAY_ATOMIC_NEXT = 3
 } SayAtomicMode;
 
 static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
@@ -294,7 +293,7 @@ static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
         parent = curMatch != NULL ? matchRef(db, curMatch) : MATCH_REF_NULL;
         vmap = NULL;
         isNonAtomicChild = true;
-    } else if (atomicMode == SAY_ATOMIC_INIT || atomicMode == SAY_ATOMIC_INIT_RETAIN) {
+    } else if (atomicMode == SAY_ATOMIC_INIT) {
         Atomically* targetAtomically = NULL;
         if (atomicKey != NULL && atomicKey[0] != '\0') {
             targetAtomically = dbGetOrCreateAtomically(db, atomicKey);
@@ -323,9 +322,6 @@ static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
             parent = matchRef(db, curMatch);
         } else {
             parent = MATCH_REF_NULL;
-        }
-        if (atomicMode == SAY_ATOMIC_INIT_RETAIN && curMatch != NULL) {
-            inheritDestructorsFromMatch = curMatch;
         }
         // Never propagate parentMatch's VersionMap onto an -init statement.
         isNonAtomicChild = true;
@@ -434,8 +430,6 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
         atomicMode = SAY_ATOMIC_NONATOMIC;
     } else if (strcmp(modeStr, "init") == 0) {
         atomicMode = SAY_ATOMIC_INIT;
-    } else if (strcmp(modeStr, "init-retain") == 0) {
-        atomicMode = SAY_ATOMIC_INIT_RETAIN;
     } else if (strcmp(modeStr, "next") == 0) {
         atomicMode = SAY_ATOMIC_NEXT;
     } else {
@@ -451,9 +445,7 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
         destructorCode = NULL;
     }
 
-    if (self->inSubscription &&
-        atomicMode != SAY_ATOMIC_INIT &&
-        atomicMode != SAY_ATOMIC_INIT_RETAIN) {
+    if (self->inSubscription && atomicMode != SAY_ATOMIC_INIT) {
         Jim_SetResultString(interp, "Cannot call Say within Subscribe (use -init)", -1);
         goto err;
     }

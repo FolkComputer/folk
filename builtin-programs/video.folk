@@ -59,10 +59,10 @@ When /someone/ wishes /p/ plays video /path/ with /...options/ {
     }
     # The image rule needs at least one option, even for video-only wishes.
     if {[dict size $options] == 0} { set options {position {0 0}} }
-    # Atomically, so that the previous frame stays up until the next
-    # one has been loaded onto the GPU.
+    # Inherits the video frame sequence so the previous frame stays up
+    # until the next one has been loaded onto the GPU.
     When $p has video $path frame /im/ {
-        Wish -init -key [list video-display $p $path] -keep 100ms $p displays image $im with {*}$options
+        Wish $p displays image $im with {*}$options
     }
 }
 

@@ -149,7 +149,7 @@ When /wisher/ wishes /p/ draws toy shader /shaderCode/ {
     When $p has canvas /id/ with /...wiOptions/ &\
          the clock time is /t/ {
         set wiResolution [list [dict get $wiOptions width] [dict get $wiOptions height]]
-        Wish -init -key [list toy-shader $p $id $sha1] -keep 100ms the GPU draws pipeline $sha1 onto canvas $id \
+        Wish the GPU draws pipeline $sha1 onto canvas $id \
             with arguments [list $wiResolution [- $t $startTime]]
     }
 }

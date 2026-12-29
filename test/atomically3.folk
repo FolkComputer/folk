@@ -6,15 +6,15 @@ When the step is /s/ {
 }
 
 Say -init -key impulses the number of step impulses is 0
-When -converged the derived step is /s/ {
-    set n [dict get [QueryOne! the number of step impulses is /n/] n]
-    Say -init -key impulses the number of step impulses is [+ $n 1]
-    Claim -next the step is [+ $s 1]
+When -converged the derived step is /s/ &\
+     the number of step impulses is /n/ {
+    Say -next -key impulses the number of step impulses is [+ $n 1]
+    Claim -next -key clock-step the step is [+ $s 1]
 }
 
 sleep 2.0
 
-set n [dict get [QueryOne! the number of step impulses is /n/] n]
+set n [dict get [QueryOne! -atomically the number of step impulses is /n/] n]
 puts $n
 
 assert {$n > 5}

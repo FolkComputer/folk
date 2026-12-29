@@ -639,12 +639,6 @@ proc When {args} {
         Notify: save hold on $on with key $rawKey clause $statement
     }
 
-    # Capturing `When -init` retains resources from the enclosing match so
-    # captured pointers survive parent match teardown.
-    if {$sayAtomicMode eq "init" && !$isNonCapturing} {
-        set sayAtomicMode "init-retain"
-    }
-
     tailcall SayWithSource {*}$sourceInfo \
         $keepMs $sayAtomicMode $atomicKey {} \
         {*}$statement

@@ -86,12 +86,10 @@ assert {$la3Start - $laT0 >= 300}
 
 # --- 4. Same-clause When -converged ticker loop ---
 Say -init -key tick_count tick_count is 0
-When -converged tick_pulse {
-    set n [dict get [QueryOne! tick_count is /n/] n]
-    incr n
-    Say -init -key tick_count tick_count is $n
+When -converged tick_pulse & tick_count is /n/ {
     if {$n < 5} {
-        Claim -next tick_pulse
+        Say -next -key tick_count tick_count is [+ $n 1]
+        Claim -next -key ticker tick_pulse
     }
 }
 Claim -init -key ticker tick_pulse
@@ -99,7 +97,7 @@ Claim -init -key ticker tick_pulse
 set tickOk false
 set deadline [expr {[clock milliseconds] + 3000}]
 while {[clock milliseconds] < $deadline} {
-    if {[dict get [QueryOne! tick_count is /n/] n] == 5} {
+    if {[dict get [QueryOne! -atomically tick_count is /n/] n] == 5} {
         set tickOk true
         break
     }

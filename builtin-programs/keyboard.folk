@@ -86,8 +86,8 @@ When /keyboard/ is a keyboard device {
     Claim -init -key [list local-keymaps $keyboard] \
         $keyboard has keymaps [dict create]
 
-    When /page/ is a keyboard with path $keyboard locale /locale/ {
-        set localKeymaps [QueryOne! $keyboard has keymaps /./ -default {}]
+    When -converged /page/ is a keyboard with path $keyboard locale /locale/ &\
+         $keyboard has keymaps /localKeymaps/ {
         if {[dict exists $localKeymaps $locale]} {
             return
         }
@@ -97,7 +97,7 @@ When /keyboard/ is a keyboard device {
         }
         set map [keymap load $locale]
         dict set localKeymaps $locale $map
-        Claim -init -key [list local-keymaps $keyboard] \
+        Claim -next -key [list local-keymaps $keyboard] \
             $keyboard has keymaps $localKeymaps
 
         # TODO: do this removal (it's slow and happens even when we

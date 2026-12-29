@@ -30,7 +30,7 @@ When the image library is /imageLib/ &\
       set y [expr {($frameNumber % $rows) * $spriteHeight}]
 
       set subimage [$imageLib slice $im $x $y $spriteWidth $spriteHeight]
-      Wish -init -key [list sprite $p $path] -keep 100ms $p displays image $subimage with {*}$options
+      Wish $p displays image $subimage with {*}$options
   }
 }
 

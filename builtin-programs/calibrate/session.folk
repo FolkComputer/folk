@@ -285,8 +285,9 @@ Claim the calibration initializer is [fn unrefinedCalibrateCameraAndProjector] w
 # every pair is collected, then fit the shared camera/projector intrinsics.
 When /someone/ wishes to collect calibration pairs /pairs/ using measurements /measurements/ in session /session/ {
     fn collectNextPair! {index} {
+        set stepFlag [expr {$index == 0 ? "-init" : "-next"}]
         if {$index == [llength $pairs]} {
-            When -init -key active-calibration {
+            When $stepFlag -key active-calibration {
                 Claim the calibration session $session is optimizing
                 When the calibration model library is /modelLib/ &\
                      the calibration matrix library is /matLib/ &\
@@ -318,7 +319,7 @@ When /someone/ wishes to collect calibration pairs /pairs/ using measurements /m
         }
         lassign [lindex $pairs $index] camera display
         Claim -init -on builtin-programs/calibrate/calibrate.folk -key collection-complete {}
-        When -init -key active-calibration {
+        When $stepFlag -key active-calibration {
             Claim the calibration session $session is collecting camera $camera to display $display at index $index of [llength $pairs]
             Wish to calibrate camera $camera to display $display using measurements $measurements
             When the calibration collection completed run /run/ with /poses/ at /timestamp/ {

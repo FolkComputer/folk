@@ -7,22 +7,15 @@ When the atomic version is /v/ {
     Claim the derived version is $v
 }
 
-When the version is /v/ {
-    Claim -init -key ver the atomic version is $v
-}
-
-Claim -init -key src-ver the version is 1
+Claim -init -key ver the atomic version is 1
 When -converged the atomic version is 1 {
-    Claim -init -key src-ver the version is 2
+    Claim -next the atomic version is 2
     Claim -nonatomically blooper
     sleep 0.5
 
-    # At this point, `the atomic version is 2` should be present but
-    # in an unconverged version (so we won't get it in the query
-    # response), and `the atomic version is 1` should be present and
-    # returned by the query, being part of the last converged
-    # version.
-
+    # At this point, `the atomic version is 2` is present in an unconverged
+    # version (so it must not appear in atomic queries), while `the atomic
+    # version is 1` is still current and returned.
     set atomicResults [QuerySimple! true /someone/ claims the atomic version is /v/]
     assert {[llength $atomicResults] == 1}
     assert {[dict get [lindex $atomicResults 0] v] == 1}

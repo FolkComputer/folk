@@ -95,7 +95,7 @@ When the quad library is /quadLib/ &\
                 if {$maxLength == 0} { return }
                 set scale [::math::min 36.0 [/ 3600.0 $maxLength]]
 
-                Wish -init -key [list title $thing $label $disp] -keep 100ms to draw text onto $disp with \
+                Wish to draw text onto $disp with \
                     position $dispPosition \
                     scale $scale radians $dispRadians anchor $textAnchor \
                     text $text
