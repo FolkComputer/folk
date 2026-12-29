@@ -1,0 +1,58 @@
+# Tests concurrent Claim -init reset vs Claim -next (MC_ResetRace.tla)
+# and verifies plain Claim is rejected inside When -converged.
+
+# --- Part 1: Plain Claim inside When -converged must error ---
+Claim -init -key errcheck errcheck_go
+When -converged errcheck_go {
+    set code [catch { Claim forbidden_present_claim } err]
+    assert {$code == 1}
+    assert {[string match "*When -converged*" $err]}
+    Claim -nonatomically errcheck_ok
+}
+
+# --- Part 2: Concurrent Reset Race (MC_ResetRace.tla) ---
+When the frame is /f/ {
+    Claim drew $f
+}
+
+When -converged the frame is f0 {
+    Claim -next the frame is f1
+}
+
+When the cfg is c0 {
+    Claim -next the cfg is c1
+}
+
+When the cfg is c1 {
+    Claim -init -key cam the frame is f_reset
+}
+
+When errcheck_ok {
+    Claim -init -key cam the frame is f0
+    Claim -init -key cfg the cfg is c0
+}
+
+# Poll until both cfg=1 and drew f_reset are visible, checking NoTornState /
+# NoResetCollision at every instant!
+set deadline [expr {[clock milliseconds] + 5000}]
+set sawReset false
+while {[clock milliseconds] < $deadline} {
+    set drawn [Query! -atomically drew /f/]
+    # Must never have more than 1 frame drawn simultaneously (NoResetCollision / NoTornState)
+    assert {[llength $drawn] <= 1}
+    if {[llength $drawn] == 1 && [dict get [lindex $drawn 0] f] eq "f_reset"} {
+        if {[__atomicallyLatestConverged cfg] == 1} {
+            set sawReset true
+            break
+        }
+    }
+    sleep 0.01
+}
+
+assert {$sawReset}
+# f0 and f1 must not be visible once f_reset has converged
+set drawn [Query! -atomically drew /f/]
+assert {[llength $drawn] == 1}
+assert {[dict get [lindex $drawn 0] f] eq "f_reset"}
+
+Exit! 0

@@ -20,8 +20,8 @@ Assert! when {
             }
 
             Retract! we are active
-            Hold! {sleep 1; When {
-                Hold! {
+            When -init -key fn2-outer {sleep 1; When {
+                When -init -key fn2-inner {
                     hello $t
                 }
             }}

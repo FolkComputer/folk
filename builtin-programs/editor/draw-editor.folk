@@ -27,8 +27,8 @@ When /editor/ is an editor with /...options/ &\
 
     # Editor gold dashed outline.
     When $editor has resolved geometry /geom/ &\
-         -atomicallyWithKey [list outline $editor] the clock time is /t/ {
-        Wish to draw a dashed line onto $editor with points \
+         the clock time is /t/ {
+        Wish -init -key [list outline $editor] -keep 100ms to draw a dashed line onto $editor with points \
             [list [list 0 0] \
                  [list $geom(width) 0] \
                  [list $geom(width) $geom(height)] \

@@ -460,7 +460,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     # Maintain a convergence-tracking zone around each tag, so the tag
     # (its downstream statements) doesn't blink out until the next
     # detection is fully converged.
-    When -atomically tag $tag has detection /det/ on camera $camera at timestamp /timestamp/ {
+    When tag $tag has detection /det/ on camera $camera at timestamp /timestamp/ {
 
         package require linalg
         namespace import \
@@ -525,15 +525,15 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
                                unfreezeTime $timestamp]
             }
 
-            Hold! -key [list tag $tag stabilization] \
-                Claim tag $tag is stabilized with state $state
+            Claim -init -key [list tag $tag stabilization] \
+                tag $tag is stabilized with state $state
         }
 
         # Note that (for now) this pose statement is only imperatively
         # queried (by future invocations of this same code), not
         # reacted to. No need to give it a keep time.
-        Hold! -key [list tag pose $tag] \
-            Claim tag $tag has pose $tagPose at timestamp $timestamp
+        Claim -init -key [list tag pose $tag] \
+            tag $tag has pose $tagPose at timestamp $timestamp
 
         set r [expr {$tagSize / 2}]
         # Vertex order needs to be clockwise to align with
@@ -550,7 +550,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         }]
         set quad [$quadLib create $camera $vertices]
 
-        Claim tag $tag has quad $quad
+        Claim -init -key [list tag-quad $tag $camera] -keep 100ms tag $tag has quad $quad
     }
     }
 }
@@ -578,13 +578,14 @@ When display /disp/ has width /displayWidth/ height /displayHeight/ &\
         [list 0 [expr {2.0/$displayHeight}] -1] \
         [list 0 0 1]]
 
-    When -atomically $tag has quad /quad/ in space "display $disp" {
+    When $tag has quad /quad/ in space "display $disp" {
         lassign [lmap v [$quadLib vertices $quad] {
             $poseLib project $displayIntrinsics \
                 $displayWidth $displayHeight $v
         }] a b c d
 
-        Wish the GPU draws pipeline "composite-canvas" with arguments \
+        Wish -init -key [list composite-canvas $tag $disp $writableTextureId] -keep 100ms \
+            the GPU draws pipeline "composite-canvas" with arguments \
             [list [list $displayWidth $displayHeight] \
                  $displayToClip \
                  [dict get $wiOptions texture] $a $b $c $d] \

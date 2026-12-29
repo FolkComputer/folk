@@ -16,10 +16,10 @@ $cc include "db.h"
 $cc code {
     extern Db* db;
     extern Clause* jimObjToClause(Jim_Interp* interp, Jim_Obj* obj);
-    extern void HoldStatementGlobally(const char *key, double version,
-                                     Clause *clause, long keepMs, Destructor* destructor,
-                                     const char *sourceFileName, int sourceLineNumber);
-    extern Statement* HoldStatementGloballyAcquiring(const char *key, double version,
+    extern void InitStatementGlobally(const char *key,
+                                      Clause *clause, long keepMs, Destructor* destructor,
+                                      const char *sourceFileName, int sourceLineNumber);
+    extern Statement* InitStatementGloballyAcquiring(const char *key,
                                                      Clause *clause, long keepMs, Destructor* destructor,
                                                      const char *sourceFileName, int sourceLineNumber,
                                                      Match* inheritDestructorsFromMatch);
@@ -33,7 +33,9 @@ $cc code {
         int nBindings;
         EnvironmentBinding bindings[];
     } Environment;
-    extern Environment* clauseUnify(Jim_Interp* interp, Clause* a, Clause* b);
+    extern Environment* clauseUnify(Jim_Interp* interp,
+                                    const Clause* pattern,
+                                    const Clause* statement);
 
     typedef struct Collect {
         char* _Atomic patternStr;
@@ -43,6 +45,49 @@ $cc code {
     #define COLLECTS_MAX 1000
     Collect collects[COLLECTS_MAX];
     pthread_mutex_t collectsMutex;
+
+    typedef struct CollectVersion {
+        char* key;
+        int latestVersion;
+    } CollectVersion;
+    CollectVersion collectVersions[COLLECTS_MAX];
+    int collectVersionsCount = 0;
+    pthread_mutex_t publishMutex;
+
+    // Publishes `clause` on `collectKey` only if `snapshotVersion` is newer
+    // than any previously published snapshot for this key. Takes ownership of `clause`.
+    static void publishCollectSnapshot(const char* collectKey, int snapshotVersion,
+                                       Clause* clause, Destructor* destructor) {
+        pthread_mutex_lock(&publishMutex);
+        int idx = -1;
+        for (int i = 0; i < collectVersionsCount; i++) {
+            if (strcmp(collectVersions[i].key, collectKey) == 0) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx == -1) {
+            if (collectVersionsCount < COLLECTS_MAX) {
+                idx = collectVersionsCount++;
+                collectVersions[idx].key = strdup(collectKey);
+                collectVersions[idx].latestVersion = -1;
+            }
+        }
+        if (idx != -1 && snapshotVersion <= collectVersions[idx].latestVersion) {
+            pthread_mutex_unlock(&publishMutex);
+            clauseFree(clause);
+            return;
+        }
+        if (idx != -1) {
+            collectVersions[idx].latestVersion = snapshotVersion;
+        }
+        Statement* stmt = InitStatementGloballyAcquiring(
+            collectKey, clause, 0, destructor, NULL, 0, NULL);
+        pthread_mutex_unlock(&publishMutex);
+        if (stmt != NULL) {
+            statementRelease(db, stmt);
+        }
+    }
 
     static int64_t timestamp_get(clockid_t clk_id) {
         // Returns timestamp in nanoseconds.
@@ -75,6 +120,7 @@ $cc code {
 
 $cc proc init {} void {
     pthread_mutex_init(&collectsMutex, NULL);
+    pthread_mutex_init(&publishMutex, NULL);
 }
 $cc proc Recollect! {Jim_Obj* patternObj bool isAtomically} bool {
     // Order snapshots by when their queries start, so a slow older query
@@ -99,8 +145,7 @@ $cc proc Recollect! {Jim_Obj* patternObj bool isAtomically} bool {
     ResultSet* collectorsSet = dbQuery(db, collectorPattern);
     if (collectorsSet->nResults == 0) {
         Clause* emptyClause = clauseNew(0);
-        HoldStatementGlobally(collectKey, snapshotVersion,
-                              emptyClause, 0, NULL, NULL, 0);
+        publishCollectSnapshot(collectKey, snapshotVersion, emptyClause, NULL);
     } else {
         Clause* pattern = jimObjToClause(interp, patternObj);
 
@@ -197,16 +242,8 @@ $cc proc Recollect! {Jim_Obj* patternObj bool isAtomically} bool {
             statementRelease(db, resultStmts[i]);
         }
         free(resultStmts);
-        Statement* stmt =
-            HoldStatementGloballyAcquiring(collectKey, snapshotVersion,
-                                           collectedClause, 0, resources,
-                                           NULL, 0, NULL);
+        publishCollectSnapshot(collectKey, snapshotVersion, collectedClause, resources);
         destructorRelease(resources);
-
-        if (stmt != NULL) {
-            dbInflightDecr(db, stmt);
-            statementRelease(db, stmt);
-        }
     }
 
     free(collectKey);

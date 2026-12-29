@@ -1,0 +1,98 @@
+# Smoke test for Match pinning (finished & in-flight pendingPins),
+# When -init multi-statement grouping, and empty {} clear on -init and -next.
+
+# --- Part 1: Pinning an already-finished Match ---
+Say -init -key runs1 runs1 is 0
+
+When cfg_tag {
+    set n [dict get [QueryOne! runs1 is /n/] n]
+    Say -init -key runs1 runs1 is [+ $n 1]
+    Claim cfg_derived
+}
+
+When -converged c0 {
+    Claim -next c1
+    Claim -next cfg_tag
+}
+
+When -init -key cfg {
+    Claim c0
+    Claim cfg_tag
+}
+
+When -converged c1 {
+    set derived [Query! -atomically cfg_derived]
+    assert {[llength $derived] == 1}
+
+    # c0 must have been reaped once cfg converged to 1
+    assert {[llength [Query! /someone/ claims c0]] == 0}
+
+    # When cfg_tag must have executed its body EXACTLY ONCE (pinned, not re-run)
+    set n [dict get [QueryOne! runs1 is /n/] n]
+    assert {$n == 1}
+
+    # Empty clear with Claim -next {}
+    Claim -next {}
+    Assert! part1_cleared
+}
+
+When part1_cleared {
+    set deadline [expr {[clock milliseconds] + 2000}]
+    while {[clock milliseconds] < $deadline} {
+        if {[llength [Query! /someone/ claims c1]] == 0 &&
+            [llength [Query! /someone/ claims cfg_derived]] == 0} {
+            Assert! part1_done
+            return
+        }
+        sleep 0.01
+    }
+    error "Claim -next {} failed to clear cfg!"
+}
+
+# --- Part 2: Pinning an in-flight Match (pendingPins) ---
+Say -init -key runs2 runs2 is 0
+
+When slow_tag {
+    set n [dict get [QueryOne! runs2 is /n/] n]
+    Say -init -key runs2 runs2 is [+ $n 1]
+    sleep 0.3
+    Claim slow_derived
+}
+
+When p0 {
+    Claim -next p1
+    Claim -next slow_tag
+}
+
+When part1_done {
+    When -init -key cfg2 {
+        Claim p0
+        Claim slow_tag
+    }
+}
+
+When -converged p1 {
+    set derived [Query! -atomically slow_derived]
+    assert {[llength $derived] == 1}
+
+    assert {[llength [Query! /someone/ claims p0]] == 0}
+
+    set n [dict get [QueryOne! runs2 is /n/] n]
+    assert {$n == 1}
+
+    # Empty clear with Claim -init -key cfg2 {}
+    Claim -init -key cfg2 {}
+    Assert! part2_cleared
+}
+
+When part2_cleared {
+    set deadline [expr {[clock milliseconds] + 2000}]
+    while {[clock milliseconds] < $deadline} {
+        if {[llength [Query! /someone/ claims p1]] == 0 &&
+            [llength [Query! /someone/ claims slow_derived]] == 0} {
+            Exit! 0
+        }
+        sleep 0.01
+    }
+    error "Claim -init {} failed to clear cfg2!"
+}

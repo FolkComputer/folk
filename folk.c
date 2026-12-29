@@ -203,107 +203,181 @@ static int RetractFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     return (JIM_OK);
 }
 
-static void reactToNewStatement(StatementRef ref, const Trie* prevTrie);
+static void reactToNewStatement(StatementRef ref, VersionMap* newVmap, const Trie* prevTrie);
+static void onConvergedCallback(StatementRef* stmts, int nStmts, AtomicallyVersion* convergedVersion);
+static void onLookaheadWakeCallback(StatementRef* stmts, int nStmts, AtomicallyVersion* wakeVersion);
 
-int64_t _Atomic latestVersion = 0; // TODO: split by key?
-// Note: returns an acquired statement that the caller should release.
-Statement* HoldStatementGloballyAcquiring(const char *key, double version,
+// Emits a sequenced -init statement (or empty clear when clause->nTerms == 0)
+// on `key`. Takes ownership of `clause`. Returns an acquired Statement* (if a
+// new statement was created) that the caller must release, or NULL.
+Statement* InitStatementGloballyAcquiring(const char *key,
                                           Clause *clause, long keepMs, Destructor* destructor,
                                           const char *sourceFileName, int sourceLineNumber,
                                           Match* inheritDestructorsFromMatch) {
-/* #ifdef TRACY_ENABLE */
-/*     char *s = clauseToString(clause); */
-/*     TracyCMessageFmt("hold: %.200s", s); free(s); */
-/* #endif */
+    Atomically* atomically = dbGetOrCreateAtomically(db, key);
+    VersionMap* vmap = dbAcquireInitVersion(db, atomically);
+    Statement* newStmt = NULL;
 
-    StatementRef oldRef; Statement* newStmt;
-
-    newStmt = dbHoldStatement(db, key, version,
-                              clause, keepMs,
-                              sourceFileName, sourceLineNumber,
-                              destructor, inheritDestructorsFromMatch,
-                              &oldRef);
-
-    if (!statementRefIsNull(oldRef)) {
-        Statement* stmt;
-        if ((stmt = statementAcquire(db, oldRef))) {
-            statementDecrParentCountAndMaybeRemoveSelf(db, stmt);
-            statementRelease(db, stmt);
-        }
+    if (clause->nTerms > 0) {
+        StatementRef reusedRef;
+        newStmt = dbInsertOrReuseStatement(db, clause, keepMs, vmap, true,
+                                           sourceFileName, sourceLineNumber,
+                                           MATCH_REF_NULL, destructor,
+                                           inheritDestructorsFromMatch,
+                                           &reusedRef);
+    } else {
+        clauseFree(clause);
     }
 
+    versionMapInflightDecr(db, vmap);
+    versionMapDropRef(vmap);
     return newStmt;
 }
-void HoldStatementGlobally(const char *key, double version,
+void InitStatementGlobally(const char *key,
                            Clause *clause, long keepMs, Destructor* destructor,
                            const char *sourceFileName, int sourceLineNumber) {
-    Statement* stmt = HoldStatementGloballyAcquiring(key, version,
-                                                     clause, keepMs, destructor,
+    Statement* stmt = InitStatementGloballyAcquiring(key, clause, keepMs, destructor,
                                                      sourceFileName, sourceLineNumber, NULL);
     if (stmt != NULL) {
-        dbInflightDecr(db, stmt);
         statementRelease(db, stmt);
     }
 }
-static int HoldStatementGloballyFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    ENSURE(argc == 8 || argc == 9);
 
-    const char* sourceFileName;
-    long sourceLineNumber;
-    sourceFileName = Jim_String(argv[6]);
-    if (sourceFileName == NULL) { return JIM_ERR; }
-    if (Jim_GetLong(interp, argv[7], &sourceLineNumber) == JIM_ERR) {
-        return JIM_ERR;
-    }
+typedef enum SayAtomicMode {
+    SAY_ATOMIC_INHERIT = 0,
+    SAY_ATOMIC_NONATOMIC = 1,
+    SAY_ATOMIC_INIT = 2,
+    SAY_ATOMIC_INIT_RETAIN = 3,
+    SAY_ATOMIC_NEXT = 4
+} SayAtomicMode;
 
-    const char *key = Jim_GetString(argv[1], NULL);
-    double version; Jim_GetDouble(interp, argv[2], &version);
-    Clause *clause = jimObjToClause(interp, argv[3]);
-    long keepMs; Jim_GetLong(interp, argv[4], &keepMs);
-    int destructorCodeLen;
-    const char* destructorCode = Jim_GetString(argv[5], &destructorCodeLen);
-    if (destructorCodeLen == 0) {
-        destructorCode = NULL;
-    }
+static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
+               SayAtomicMode atomicMode, const char* atomicKey,
+               const char *destructorCode,
+               const char *sourceFileName, int sourceLineNumber,
+               StatementRef* outRef) {
+    *outRef = STATEMENT_REF_NULL;
 
-    int retainResources = 0;
-    if (argc == 9 && Jim_GetBoolean(interp, argv[8], &retainResources) != JIM_OK) {
-        clauseFree(clause);
-        return JIM_ERR;
-    }
-    Destructor* destructor = NULL;
-    if (destructorCode != NULL) {
-        destructor = destructorNew(destructorHelper, strdup(destructorCode));
-        destructorRetain(destructor);
-    }
-    Statement* stmt = HoldStatementGloballyAcquiring(key, version,
-        clause, keepMs, destructor, sourceFileName, sourceLineNumber,
-        retainResources && self != NULL ? self->currentMatch : NULL);
-    if (destructor != NULL) { destructorRelease(destructor); }
-    if (stmt != NULL) {
-        dbInflightDecr(db, stmt);
-        statementRelease(db, stmt);
-    }
+    Match* curMatch = self != NULL ? self->currentMatch : NULL;
+    MatchRef parent = MATCH_REF_NULL;
+    Match* inheritDestructorsFromMatch = NULL;
+    VersionMap* vmap = NULL;
+    bool isNonAtomicChild = false;
+    bool releaseInitInflight = false;
 
-    return (JIM_OK);
-}
+    if (atomicMode == SAY_ATOMIC_INHERIT) {
+        if (clause->nTerms == 0) {
+            Jim_SetResultString(interp, "Empty clause requires -init or -next", -1);
+            clauseFree(clause);
+            return JIM_ERR;
+        }
+        if (curMatch != NULL) {
+            if (matchWhenKind(curMatch) == WHEN_CONVERGED) {
+                Jim_SetResultString(interp,
+                    "Cannot call Claim/Wish/Say without -next, -init, or -nonatomically inside When -converged",
+                    -1);
+                clauseFree(clause);
+                return JIM_ERR;
+            }
+            parent = matchRef(db, curMatch);
+            vmap = matchBodyVersionMap(curMatch);
+        } else {
+            parent = MATCH_REF_NULL;
+            vmap = NULL;
+        }
+    } else if (atomicMode == SAY_ATOMIC_NONATOMIC) {
+        if (clause->nTerms == 0) {
+            Jim_SetResultString(interp, "Empty clause requires -init or -next", -1);
+            clauseFree(clause);
+            return JIM_ERR;
+        }
+        parent = curMatch != NULL ? matchRef(db, curMatch) : MATCH_REF_NULL;
+        vmap = NULL;
+        isNonAtomicChild = true;
+    } else if (atomicMode == SAY_ATOMIC_INIT || atomicMode == SAY_ATOMIC_INIT_RETAIN) {
+        Atomically* targetAtomically = NULL;
+        if (atomicKey != NULL && atomicKey[0] != '\0') {
+            targetAtomically = dbGetOrCreateAtomically(db, atomicKey);
+        } else {
+            VersionMap* bodyVmap = curMatch != NULL ? matchBodyVersionMap(curMatch) : NULL;
+            AtomicallyVersion* inner = versionMapInnermost(bodyVmap);
+            if (inner != NULL) {
+                targetAtomically = dbAtomicallyVersionAtomically(inner);
+            } else {
+                char defaultKey[256];
+                snprintf(defaultKey, sizeof(defaultKey), "%s:%d",
+                         sourceFileName != NULL ? sourceFileName : "<unknown>",
+                         sourceLineNumber);
+                targetAtomically = dbGetOrCreateAtomically(db, defaultKey);
+            }
+            versionMapDropRef(bodyVmap);
+        }
 
+        vmap = dbAcquireInitVersion(db, targetAtomically);
+        releaseInitInflight = true;
 
-static StatementRef Say(Clause* clause, long keepMs,
-                        AtomicallyVersion* const* atomicallyVersions,
-                        int atomicallyVersionsCount,
-                        const char *destructorCode,
-                        const char *sourceFileName, int sourceLineNumber) {
-    MatchRef parent;
-    if (self->currentMatch) {
-        parent = matchRef(db, self->currentMatch);
+        // If -keep is given inside a match for a non-empty statement, tie
+        // lifecycle to parentMatch so removing the parent starts the keep
+        // timer (while a newer converged version still reaps it immediately).
+        if (clause->nTerms > 0 && keepMs > 0 && curMatch != NULL) {
+            parent = matchRef(db, curMatch);
+        } else {
+            parent = MATCH_REF_NULL;
+        }
+        if (atomicMode == SAY_ATOMIC_INIT_RETAIN && curMatch != NULL) {
+            inheritDestructorsFromMatch = curMatch;
+        }
+        // Never propagate parentMatch's VersionMap onto an -init statement.
+        isNonAtomicChild = true;
+    } else if (atomicMode == SAY_ATOMIC_NEXT) {
+        if (curMatch == NULL) {
+            Jim_SetResultString(interp, "Cannot call Claim/Wish/Say -next outside a When match", -1);
+            clauseFree(clause);
+            return JIM_ERR;
+        }
+        Atomically* targetAtomically = NULL;
+        if (atomicKey != NULL && atomicKey[0] != '\0') {
+            targetAtomically = dbGetOrCreateAtomically(db, atomicKey);
+        } else {
+            VersionMap* bodyVmap = matchBodyVersionMap(curMatch);
+            AtomicallyVersion* inner = versionMapInnermost(bodyVmap);
+            if (inner == NULL) {
+                versionMapDropRef(bodyVmap);
+                Jim_SetResultString(interp,
+                    "Claim/Wish/Say -next requires an enclosing atomic version or -key", -1);
+                clauseFree(clause);
+                return JIM_ERR;
+            }
+            targetAtomically = dbAtomicallyVersionAtomically(inner);
+            versionMapDropRef(bodyVmap);
+        }
 
-    } else {
+        bool dropped = false;
+        const char* errMsg = NULL;
+        vmap = dbAcquireNextVersion(db, targetAtomically, curMatch, &dropped, &errMsg);
+        if (errMsg != NULL) {
+            Jim_SetResultString(interp, errMsg, -1);
+            clauseFree(clause);
+            return JIM_ERR;
+        }
+        if (dropped) {
+            clauseFree(clause);
+            return JIM_OK;
+        }
         parent = MATCH_REF_NULL;
-        char *s = clauseToString(clause);
-        fprintf(stderr, "Warning: Creating Say without parent match (%.100s)\n",
-                s);
-        free(s);
+        isNonAtomicChild = true;
+    }
+
+    if (clause->nTerms == 0) {
+        // Explicit empty clear: version has been allocated/claimed (isInit/isNext)
+        // with 0 statements, so releasing its inflight will converge and reap
+        // the previous version cleanly.
+        clauseFree(clause);
+        if (releaseInitInflight) {
+            versionMapInflightDecr(db, vmap);
+        }
+        versionMapDropRef(vmap);
+        return JIM_OK;
     }
 
     Destructor* destructor = NULL;
@@ -314,33 +388,35 @@ static StatementRef Say(Clause* clause, long keepMs,
 
     StatementRef reusedRef;
     Statement* stmt = dbInsertOrReuseStatement(db, clause,
-                                    keepMs, atomicallyVersions, atomicallyVersionsCount,
-                                    sourceFileName, sourceLineNumber,
-                                    parent, destructor, NULL,
-                                    &reusedRef);
+                                               keepMs, vmap, isNonAtomicChild,
+                                               sourceFileName, sourceLineNumber,
+                                               parent, destructor,
+                                               inheritDestructorsFromMatch,
+                                               &reusedRef);
     if (destructor != NULL) { destructorRelease(destructor); }
 
-    if (stmt != NULL) {
-        StatementRef ref = statementRef(db, stmt);
-
-        dbInflightDecr(db, stmt);
-        statementRelease(db, stmt);
-        return ref;
-
-    } else {
-        return reusedRef;
+    if (releaseInitInflight) {
+        versionMapInflightDecr(db, vmap);
     }
+    versionMapDropRef(vmap);
+
+    if (stmt != NULL) {
+        *outRef = statementRef(db, stmt);
+        statementRelease(db, stmt);
+    } else {
+        *outRef = reusedRef;
+    }
+    return JIM_OK;
 }
 
 static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     ENSURE(argc >= 7);
-    Clause* clause = jimObjsToClause(argc - 6, argv + 6);
-    AtomicallyVersion** atomicallyVersions = NULL;
+    Clause* clause = jimObjsToClause(argc - 7, argv + 7);
 
-    const char* sourceFileName;
-    long sourceLineNumber;
-    sourceFileName = Jim_String(argv[1]);
+    const char* sourceFileName = Jim_String(argv[1]);
     if (sourceFileName == NULL) { goto err; }
+
+    long sourceLineNumber;
     if (Jim_GetLong(interp, argv[2], &sourceLineNumber) == JIM_ERR) {
         goto err;
     }
@@ -350,33 +426,44 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
         goto err;
     }
 
-    int atomicallyVersionsCount = Jim_ListLength(interp, argv[4]);
-    atomicallyVersions = atomicallyVersionsCount == 0 ? NULL :
-        malloc(sizeof(AtomicallyVersion*) * atomicallyVersionsCount);
-    for (int i = 0; i < atomicallyVersionsCount; i++) {
-        void* version = NULL;
-        if (sscanf(Jim_String(Jim_ListGetIndex(interp, argv[4], i)),
-                   "(AtomicallyVersion*) %p", &version) != 1 || version == NULL) {
-            Jim_SetResultString(interp, "Invalid atomic version", -1);
-            goto err;
-        }
-        atomicallyVersions[i] = version;
+    const char* modeStr = Jim_String(argv[4]);
+    SayAtomicMode atomicMode = SAY_ATOMIC_INHERIT;
+    if (strcmp(modeStr, "inherit") == 0) {
+        atomicMode = SAY_ATOMIC_INHERIT;
+    } else if (strcmp(modeStr, "nonatomic") == 0) {
+        atomicMode = SAY_ATOMIC_NONATOMIC;
+    } else if (strcmp(modeStr, "init") == 0) {
+        atomicMode = SAY_ATOMIC_INIT;
+    } else if (strcmp(modeStr, "init-retain") == 0) {
+        atomicMode = SAY_ATOMIC_INIT_RETAIN;
+    } else if (strcmp(modeStr, "next") == 0) {
+        atomicMode = SAY_ATOMIC_NEXT;
+    } else {
+        Jim_SetResultString(interp, "Invalid atomic mode in SayWithSource", -1);
+        goto err;
     }
 
+    const char* atomicKey = Jim_String(argv[5]);
+
     int destructorCodeLen;
-    const char* destructorCode = Jim_GetString(argv[5], &destructorCodeLen);
+    const char* destructorCode = Jim_GetString(argv[6], &destructorCodeLen);
     if (destructorCodeLen == 0) {
         destructorCode = NULL;
     }
 
-    if (self->inSubscription) {
-        Jim_SetResultString(interp, "Cannot call Say within Subscribe", -1);
+    if (self->inSubscription &&
+        atomicMode != SAY_ATOMIC_INIT &&
+        atomicMode != SAY_ATOMIC_INIT_RETAIN) {
+        Jim_SetResultString(interp, "Cannot call Say within Subscribe (use -init)", -1);
         goto err;
     }
 
-    StatementRef ref = Say(clause, keepMs, atomicallyVersions, atomicallyVersionsCount,
-                           destructorCode, sourceFileName, (int) sourceLineNumber);
-    free(atomicallyVersions);
+    StatementRef ref;
+    if (Say(interp, clause, keepMs, atomicMode, atomicKey,
+            destructorCode, sourceFileName, (int) sourceLineNumber, &ref) != JIM_OK) {
+        return JIM_ERR;
+    }
+
     if (statementRefIsNull(ref)) {
         Jim_SetEmptyResult(interp);
     } else {
@@ -387,7 +474,6 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
     return JIM_OK;
 
  err:
-    free(atomicallyVersions);
     clauseFree(clause);
     return JIM_ERR;
 }
@@ -679,19 +765,10 @@ static int __threadIdFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     return JIM_OK;
 }
 
-static int __currentAtomicallyVersionFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
-    ENSURE(argc == 1);
-    Jim_Obj* versionsList = Jim_NewListObj(interp, NULL, 0);
-    int count = 0;
-    AtomicallyVersion* const* versions = self->currentMatch == NULL ? NULL :
-        matchAtomicallyVersions(self->currentMatch, &count);
-    for (int i = 0; i < count; i++) {
-        char ret[100];
-        snprintf(ret, 100, "(AtomicallyVersion*) %p",
-                 versions[i]);
-        Jim_ListAppendElement(interp, versionsList, Jim_NewStringObj(interp, ret, -1));
-    }
-    Jim_SetResult(interp, versionsList);
+static int __atomicallyLatestConvergedFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
+    ENSURE(argc == 2);
+    Atomically* a = dbGetOrCreateAtomically(db, Jim_String(argv[1]));
+    Jim_SetResultInt(interp, dbAtomicallyLatestConverged(a));
     return JIM_OK;
 }
 
@@ -738,7 +815,6 @@ void interpBoot(void) {
 
     Jim_CreateCommand(interp, "Assert!", AssertFunc, NULL, NULL);
     Jim_CreateCommand(interp, "Retract!", RetractFunc, NULL, NULL);
-    Jim_CreateCommand(interp, "HoldStatementGlobally!", HoldStatementGloballyFunc, NULL, NULL);
 
     Jim_CreateCommand(interp, "NotifyImpl", NotifyFunc, NULL, NULL);
 
@@ -768,7 +844,7 @@ void interpBoot(void) {
     Jim_CreateCommand(interp, "__db", __dbFunc, NULL, NULL);
     Jim_CreateCommand(interp, "__threadId", __threadIdFunc, NULL, NULL);
 
-    Jim_CreateCommand(interp, "__currentAtomicallyVersion", __currentAtomicallyVersionFunc, NULL, NULL);
+    Jim_CreateCommand(interp, "__atomicallyLatestConverged", __atomicallyLatestConvergedFunc, NULL, NULL);
     Jim_CreateCommand(interp, "__magicTraceStopIndicator", __magicTraceStopIndicatorFunc, NULL, NULL);
 
     Jim_CreateCommand(interp, "setpgrp", setpgrpFunc, NULL, NULL);
@@ -883,39 +959,56 @@ static int runBlock(Clause* bodyPattern, Clause* toUnifyWith, const Term* body,
     return error;
 }
 
-static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef stmtRef) {
-    // Dereference refs. if any fail, then skip this work item.
-    // Exception: stmtRef can be a null ref if and only if whenPattern
-    // is {}.
-    Statement* when = NULL;
+static bool termEndsWith(const Term* t, const char* suffix) {
+    size_t slen = strlen(suffix);
+    int tlen = termLen(t);
+    if ((size_t)tlen < slen) { return false; }
+    const char* ptr = termPtr(t);
+    if (memcmp(ptr + tlen - slen, suffix, slen) != 0) { return false; }
+    return ((size_t)tlen == slen || ptr[tlen - slen - 1] == ' ');
+}
+
+static WhenKind whenClauseKind(const Clause* whenClause) {
+    assert(whenClause->nTerms >= 5);
+    const Term* envTerm = whenClause->terms[whenClause->nTerms - 1];
+    if (termEndsWith(envTerm, "{__whenKind converged}")) {
+        return WHEN_CONVERGED;
+    }
+    if (termEndsWith(envTerm, "{__whenKind nonatomic}")) {
+        return WHEN_NONATOMIC;
+    }
+    return WHEN_NORMAL;
+}
+
+static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef stmtRef,
+                         VersionMap* vmap, VersionMap* inflightVmap, WhenKind whenKind) {
+    Statement* when = statementAcquire(db, whenRef);
     Statement* stmt = NULL;
-    when = statementAcquire(db, whenRef);
     if (when == NULL) {
         if (!statementRefIsNull(stmtRef)) {
             stmt = statementAcquire(db, stmtRef);
             if (stmt != NULL) {
-                dbInflightDecr(db, stmt);
                 statementQueuedReactionsDecr(stmt);
                 statementRelease(db, stmt);
             }
         }
+        versionMapInflightDecr(db, inflightVmap);
+        versionMapDropRef(vmap);
+        versionMapDropRef(inflightVmap);
         return;
     }
 
     if (!statementRefIsNull(stmtRef)) {
         stmt = statementAcquire(db, stmtRef);
         if (stmt == NULL) {
-            dbInflightDecr(db, when);
+            versionMapInflightDecr(db, inflightVmap);
+            versionMapDropRef(vmap);
+            versionMapDropRef(inflightVmap);
             statementRelease(db, when);
             return;
         }
         statementQueuedReactionsDecr(stmt);
     }
-    // Note that we have acquired `when` and `stmt` at this point, and
-    // we hold them until Tcl evaluation terminates.
-
-    // Now when is definitely non-null and stmt is non-null if
-    // applicable.
 
     Clause* whenClause = statementClause(when);
     Clause* stmtClause = stmt == NULL ? whenPattern : statementClause(stmt);
@@ -925,41 +1018,11 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
     const Term* capturedEnvStack = whenClause->terms[whenClause->nTerms - 1];
     Jim_Obj* envStackObj = termToJimObj(interp, capturedEnvStack);
 
-    // If the last frame in envStackObj is {__atomicallyKey KEY}, then
-    // it's a metadata frame that is telling us to make a fresh
-    // AtomicallyVersion on KEY, and we should consume that metadata
-    // frame before attaching the match or evaluating Tcl. An optional third
-    // element specifies the timeout in nanoseconds.
-    //
-    // If applicable, we need to create the fresh AtomicallyVersion
-    // before Tcl starts evaluation, so we need to get the Atomically
-    // for it here.
-    //
-    // (Why? Why not create the AtomicallyVersion inside Tcl, in the
-    // evaluated block? If you do that, then there is a risk that
-    // during Tcl evaluation, parent statement(s) get destroyed ->
-    // this match gets invalidated -> all its child statements fail to
-    // attach, so 0 inflight children -> this match converges
-    // immediately on Tcl evaluation completion, degenerately -> you
-    // now have a degenerate empty AtomicallyVersion and probably see
-    // a blink at the frontend. In contrast, when you create the
-    // AtomicallyVersion before evaluation, with parent
-    // childMatchesMutex held, 1. match will never make the
-    // AtomicallyVersion at all if invalidated first, or 2. the match
-    // will be preserved because it's already been made an Atomically
-    // root.)
-    Atomically* freshAtomically = NULL;
+    // Strip trailing {__whenKind ...} metadata frame before evaluation.
     int nFrames = Jim_ListLength(interp, envStackObj);
     Jim_Obj* metadata = nFrames > 0 ? Jim_ListGetIndex(interp, envStackObj, nFrames - 1) : NULL;
-    int metadataLen = metadata == NULL ? 0 : Jim_ListLength(interp, metadata);
-    if ((metadataLen == 2 || metadataLen == 3) &&
-        strcmp(Jim_String(Jim_ListGetIndex(interp, metadata, 0)), "__atomicallyKey") == 0) {
-        jim_wide timeout = 100000000; // 100ms unless When supplies -keep.
-        if (metadataLen == 3) {
-            Jim_GetWide(interp, Jim_ListGetIndex(interp, metadata, 2), &timeout);
-        }
-        freshAtomically = dbGetOrCreateAtomically(db,
-            Jim_String(Jim_ListGetIndex(interp, metadata, 1)), timeout);
+    if (metadata != NULL && Jim_ListLength(interp, metadata) == 2 &&
+        strcmp(Jim_String(Jim_ListGetIndex(interp, metadata, 0)), "__whenKind") == 0) {
         Jim_Obj* lexicalEnv = Jim_NewListObj(interp, NULL, 0);
         for (int i = 0; i < nFrames - 1; i++) {
             Jim_ListAppendElement(interp, lexicalEnv, Jim_ListGetIndex(interp, envStackObj, i));
@@ -968,21 +1031,24 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         envStackObj = lexicalEnv;
     }
 
+    bool didPin = false;
     Match* match;
     if (stmt != NULL) {
         StatementRef parents[] = { whenRef, stmtRef };
-
-        match = dbInsertMatch(db, 2, parents, freshAtomically, self->index);
+        match = dbInsertOrPinMatch(db, 2, parents, vmap, inflightVmap,
+                                   whenKind, self->index, &didPin);
     } else {
         StatementRef parents[] = { whenRef };
-        match = dbInsertMatch(db, 1, parents, freshAtomically, self->index);
+        match = dbInsertOrPinMatch(db, 1, parents, vmap, inflightVmap,
+                                   whenKind, self->index, &didPin);
     }
-    // We don't want to hang onto these inflight when running the
-    // block. A successfully attached match already owns its inflight count.
-    dbInflightDecr(db, when);
-    dbInflightDecr(db, stmt);
 
     if (match == NULL) {
+        if (!didPin) {
+            versionMapInflightDecr(db, inflightVmap);
+        }
+        versionMapDropRef(vmap);
+        versionMapDropRef(inflightVmap);
         Jim_DecrRefCount(interp, envStackObj);
         statementRelease(db, when);
         if (stmt != NULL) {
@@ -990,8 +1056,12 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         }
         return;
     }
+
+    // match now owns inflightVmap's inflightCount and has its own refs.
+    versionMapDropRef(vmap);
+    versionMapDropRef(inflightVmap);
+
     workerBeginMatch(match);
-    // make sure this is initialized
     self->inSubscription = false;
 
     int error = runBlock(whenPattern, stmtClause, body,
@@ -999,18 +1069,11 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
                          statementSourceLineNumber(when),
                          envStackObj);
 
-    int atomicallyVersionsCount;
-    AtomicallyVersion* const* atomicallyVersions =
-        matchAtomicallyVersions(match, &atomicallyVersionsCount);
-    for (int i = 0; i < atomicallyVersionsCount; i++) {
-        dbAtomicallyVersionInflightDecr(db, atomicallyVersions[i]);
-    }
-
     statementRelease(db, when);
     if (stmt != NULL) { statementRelease(db, stmt); }
 
     workerCompleteMatch();
-    matchCompleted(match);
+    dbFinishMatch(db, match);
     matchRelease(db, match);
 
     if (error == JIM_ERR) {
@@ -1020,12 +1083,8 @@ static void runWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef
         if (bodyLen > 100) bodyLen = 100;
         fprintf(stderr, "Uncaught error running When (%.*s):\n  %s\n",
                 bodyLen, termPtr(body), errorMessage);
-        /* Jim_FreeInterp(interp); */
-        /* exit(EXIT_FAILURE); */
 
     } else if (error == JIM_SIGNAL) {
-        // FIXME: I think this is the only signal handler path that
-        // actually runs mostly.
         interp->sigmask = 0;
         workerExit();
     }
@@ -1077,20 +1136,42 @@ static void runSubscribeBlock(StatementRef subscribeRef, Clause* subscribePatter
     }
 }
 
-// Copies the whenPattern Clause and all terms so it can be owned (and
-// freed) by the eventual handler of the block.
-static void pushRunWhenBlock(StatementRef whenRef, Clause* whenPattern, StatementRef stmtRef) {
-    // TODO: Ideally we wouldn't re-acquire.
-    Statement* when = statementAcquire(db, whenRef);
-    Statement* stmt = statementAcquire(db, stmtRef);
-    if (when != NULL) {
-        dbInflightIncr(when);
-        statementRelease(db, when);
+// Dispatches a RUN_WHEN work item for (whenRef, stmtRef) with `mergedVmap`
+// if permitted by whenKind, NotSuperseded, WithinLookahead, and IsCurrent.
+static void dispatchWhenReaction(StatementRef whenRef, Clause* whenPattern,
+                                 StatementRef stmtRef, VersionMap* mergedVmap,
+                                 WhenKind whenKind, bool onlyConverged) {
+    VersionMap* inflightVmap = NULL;
+    if (whenKind == WHEN_CONVERGED) {
+        if (!versionMapIsCurrent(mergedVmap)) {
+            return;
+        }
+        // Hold inflight on (k, v+1) for every (k, v) in mergedVmap until this
+        // When -converged body finishes (matches FolkAtomic.tla MatchInflightPairs).
+        inflightVmap = versionMapNextVersions(db, mergedVmap);
+        versionMapInflightIncr(inflightVmap);
+    } else {
+        if (onlyConverged) {
+            return;
+        }
+        if (!versionMapNotSuperseded(mergedVmap) ||
+            !versionMapWithinLookahead(mergedVmap)) {
+            return;
+        }
+        if (whenKind == WHEN_NORMAL) {
+            inflightVmap = versionMapRef(mergedVmap);
+            versionMapInflightIncr(inflightVmap);
+        } else {
+            inflightVmap = NULL;
+        }
     }
-    if (stmt != NULL) {
-        dbInflightIncr(stmt);
-        statementQueuedReactionsIncr(stmt);
-        statementRelease(db, stmt);
+
+    if (!statementRefIsNull(stmtRef)) {
+        Statement* stmt = statementAcquire(db, stmtRef);
+        if (stmt != NULL) {
+            statementQueuedReactionsIncr(stmt);
+            statementRelease(db, stmt);
+        }
     }
 
     appropriateWorkQueuePush((WorkQueueItem) {
@@ -1098,7 +1179,10 @@ static void pushRunWhenBlock(StatementRef whenRef, Clause* whenPattern, Statemen
        .runWhen = {
            .when = whenRef,
            .whenPattern = clauseDup(whenPattern),
-           .stmt = stmtRef
+           .stmt = stmtRef,
+           .vmap = versionMapRef(mergedVmap),
+           .inflightVmap = inflightVmap,
+           .whenKind = whenKind
        }
     });
 }
@@ -1199,18 +1283,72 @@ static Clause* unsubscriptionizeClause(Clause* subscribeClause) {
     return ret;
 }
 
-// React to the addition of a new statement: fire any pertinent
-// existing Whens & if the new statement is a When, then fire it with
-// respect to any pertinent existing statements.
-//
-// Called inside the insertion epoch with prevTrie, the immutable trie
-// snapshot immediately before this statement's CAS commit:
-//   1. Thread A: Add to DB <Claim Omar is a person> (T0 -> T1)
-//   2. Thread B: Add to DB <When /someone/ is a person { ... }> (T1 -> T2)
-//   3. Thread A: React using prevTrie T0 -> does not see When
-//   4. Thread B: React using prevTrie T1 -> finds Claim -> evals once
-static void reactToNewStatement(StatementRef ref, const Trie* prevTrie) {
-    // This is just to ensure clause validity.
+#define MAX_STMT_VMAPS 64
+
+static void dispatchAgainstStatement(StatementRef whenRef, Clause* whenPattern,
+                                     VersionMap* whenVmap, WhenKind whenKind,
+                                     StatementRef targetRef, bool onlyConverged) {
+    Statement* target = statementAcquire(db, targetRef);
+    if (target == NULL) { return; }
+    VersionMap* targetVmaps[MAX_STMT_VMAPS];
+    int nVmaps = statementSnapshotVersionMaps(target, targetVmaps, MAX_STMT_VMAPS);
+    statementRelease(db, target);
+
+    for (int i = 0; i < nVmaps; i++) {
+        if (versionMapCompatible(whenVmap, targetVmaps[i])) {
+            VersionMap* merged = versionMapMerge(whenVmap, targetVmaps[i]);
+            dispatchWhenReaction(whenRef, whenPattern, targetRef, merged,
+                                 whenKind, onlyConverged);
+            versionMapDropRef(merged);
+        }
+        versionMapDropRef(targetVmaps[i]);
+    }
+}
+
+static void dispatchAgainstWhen(StatementRef whenRef, StatementRef stmtRef,
+                                VersionMap* stmtVmap, bool claimized,
+                                bool onlyConverged) {
+    Statement* when = statementAcquire(db, whenRef);
+    if (when == NULL) { return; }
+
+    Clause* whenClause = statementClause(when);
+    WhenKind wk = whenClauseKind(whenClause);
+    if (onlyConverged && wk != WHEN_CONVERGED) {
+        statementRelease(db, when);
+        return;
+    }
+
+    Clause* unwhenized = unwhenizeClause(whenClause);
+    Clause* pattern = claimized ? claimizeClause(unwhenized) : unwhenized;
+
+    VersionMap* whenVmaps[MAX_STMT_VMAPS];
+    int nVmaps = statementSnapshotVersionMaps(when, whenVmaps, MAX_STMT_VMAPS);
+    statementRelease(db, when);
+
+    if (pattern != NULL) {
+        for (int i = 0; i < nVmaps; i++) {
+            if (versionMapCompatible(whenVmaps[i], stmtVmap)) {
+                VersionMap* merged = versionMapMerge(whenVmaps[i], stmtVmap);
+                dispatchWhenReaction(whenRef, pattern, stmtRef, merged,
+                                     wk, onlyConverged);
+                versionMapDropRef(merged);
+            }
+            versionMapDropRef(whenVmaps[i]);
+        }
+    } else {
+        for (int i = 0; i < nVmaps; i++) {
+            versionMapDropRef(whenVmaps[i]);
+        }
+    }
+
+    if (claimized) {
+        clauseFreeBorrowed(pattern);
+    }
+    clauseFreeBorrowed(unwhenized);
+}
+
+static void triggerReactionsForStatementVmap(StatementRef ref, VersionMap* vmap,
+                                             const Trie* trie, bool onlyConverged) {
     Statement* stmt = statementAcquire(db, ref);
     if (stmt == NULL) { return; }
 
@@ -1218,8 +1356,6 @@ static void reactToNewStatement(StatementRef ref, const Trie* prevTrie) {
     assert(clause != NULL);
 
     if (termEqString(clause->terms[0], "subscribe")) {
-        // nothing to do, as subscribe is handled when events are
-        // fired
         statementRelease(db, stmt);
         return;
     }
@@ -1228,99 +1364,109 @@ static void reactToNewStatement(StatementRef ref, const Trie* prevTrie) {
         termEqString(clause->terms[0], "when") &&
         termEqString(clause->terms[clause->nTerms - 3], "with") &&
         termEqString(clause->terms[clause->nTerms - 2], "environment")) {
-        // Find the query pattern of the when:
-        Clause* pattern = unwhenizeClause(clause);
-        if (pattern->nTerms == 0) {
-            // Empty pattern: When { ... }
-            pushRunWhenBlock(ref, pattern, STATEMENT_REF_NULL);
-            clauseFreeBorrowed(pattern);
-
-        } else {
-            // Scan the existing statement set for any
-            // already-existing matching statements.
-            ResultSet* existingMatchingStatements = dbQueryTrie(prevTrie, pattern);
-            for (int i = 0; i < existingMatchingStatements->nResults; i++) {
-                pushRunWhenBlock(ref, pattern,
-                                 existingMatchingStatements->results[i]);
-            }
-            free(existingMatchingStatements);
-
-            Clause* claimizedPattern = claimizeClause(pattern);
-            if (claimizedPattern) {
-                existingMatchingStatements = dbQueryTrie(prevTrie, claimizedPattern);
-                for (int i = 0; i < existingMatchingStatements->nResults; i++) {
-                    pushRunWhenBlock(ref, claimizedPattern,
-                                     existingMatchingStatements->results[i]);
+        WhenKind wk = whenClauseKind(clause);
+        if (!onlyConverged || wk == WHEN_CONVERGED) {
+            Clause* pattern = unwhenizeClause(clause);
+            if (pattern->nTerms == 0) {
+                dispatchWhenReaction(ref, pattern, STATEMENT_REF_NULL, vmap, wk, onlyConverged);
+                clauseFreeBorrowed(pattern);
+            } else {
+                ResultSet* existingMatchingStatements = dbQueryTrie(trie, pattern);
+                for (size_t i = 0; i < existingMatchingStatements->nResults; i++) {
+                    dispatchAgainstStatement(ref, pattern, vmap, wk,
+                                             existingMatchingStatements->results[i],
+                                             onlyConverged);
                 }
                 free(existingMatchingStatements);
-            }
 
-            // pattern and claimizedPattern don't allocate any new terms,
-            // so just free the clause structs themselves.
-            clauseFreeBorrowed(pattern);
-            clauseFreeBorrowed(claimizedPattern);
+                Clause* claimizedPattern = claimizeClause(pattern);
+                if (claimizedPattern) {
+                    existingMatchingStatements = dbQueryTrie(trie, claimizedPattern);
+                    for (size_t i = 0; i < existingMatchingStatements->nResults; i++) {
+                        dispatchAgainstStatement(ref, claimizedPattern, vmap, wk,
+                                                 existingMatchingStatements->results[i],
+                                                 onlyConverged);
+                    }
+                    free(existingMatchingStatements);
+                }
+
+                clauseFreeBorrowed(pattern);
+                clauseFreeBorrowed(claimizedPattern);
+            }
         }
     }
 
-    // Trigger any already-existing reactions to the addition of this
-    // statement (look for Whens that are already in the database).
     {
-        // the time is 3
-        //   -> when the time is 3 /__lambda/ with environment /__env/
         Clause* whenizedClause = whenizeClause(clause);
-
-        ResultSet* existingReactingWhens = dbQueryTrie(prevTrie, whenizedClause);
-        /* trace("Adding stmt: existing reacting whens (%d)", */
-        /*       existingReactingWhens->nResults); */
-        for (int i = 0; i < existingReactingWhens->nResults; i++) {
-            StatementRef whenRef = existingReactingWhens->results[i];
-            // when the time is /t/ /__lambda/ with environment /__env/
-            //   -> the time is /t/
-            Statement* when = statementAcquire(db, whenRef);
-            if (when) {
-                Clause* whenPattern = unwhenizeClause(statementClause(when));
-
-                pushRunWhenBlock(whenRef, whenPattern, ref);
-
-                statementRelease(db, when);
-                clauseFreeBorrowed(whenPattern); // doesn't own any terms.
-            }
+        ResultSet* existingReactingWhens = dbQueryTrie(trie, whenizedClause);
+        for (size_t i = 0; i < existingReactingWhens->nResults; i++) {
+            dispatchAgainstWhen(existingReactingWhens->results[i], ref, vmap,
+                                false, onlyConverged);
         }
         free(existingReactingWhens);
-
-        clauseFreeBorrowed(whenizedClause); // doesn't own any terms.
+        clauseFreeBorrowed(whenizedClause);
     }
+
     if (clause->nTerms > 2 && termEqString(clause->terms[1], "claims")) {
-        // Cut off `/x/ claims` from start of clause:
-        //
-        // /x/ claims the time is 3
-        //   -> when the time is 3 /__lambda/ with environment /__env/
         Clause* unclaimizedClause = unclaimizeClause(clause);
         Clause* whenizedUnclaimizedClause = whenizeClause(unclaimizedClause);
 
-        ResultSet* existingReactingWhens = dbQueryTrie(prevTrie, whenizedUnclaimizedClause);
+        ResultSet* existingReactingWhens = dbQueryTrie(trie, whenizedUnclaimizedClause);
         clauseFreeBorrowed(unclaimizedClause);
         clauseFreeBorrowed(whenizedUnclaimizedClause);
 
-        for (int i = 0; i < existingReactingWhens->nResults; i++) {
-            StatementRef whenRef = existingReactingWhens->results[i];
-            // when the time is /t/ /__lambda/ with environment /__env/
-            //   -> /someone/ claims the time is /t/
-            Statement* when = statementAcquire(db, whenRef);
-            if (when) {
-                Clause* unwhenizedWhenPattern = unwhenizeClause(statementClause(when));
-                Clause* claimizedUnwhenizedWhenPattern = claimizeClause(unwhenizedWhenPattern);
-
-                pushRunWhenBlock(whenRef, claimizedUnwhenizedWhenPattern, ref);
-
-                statementRelease(db, when);
-                clauseFreeBorrowed(unwhenizedWhenPattern);
-                clauseFreeBorrowed(claimizedUnwhenizedWhenPattern);
-            }
+        for (size_t i = 0; i < existingReactingWhens->nResults; i++) {
+            dispatchAgainstWhen(existingReactingWhens->results[i], ref, vmap,
+                                true, onlyConverged);
         }
         free(existingReactingWhens);
     }
+
     statementRelease(db, stmt);
+}
+
+static void reactToNewStatement(StatementRef ref, VersionMap* newVmap, const Trie* prevTrie) {
+    triggerReactionsForStatementVmap(ref, newVmap, prevTrie, false);
+}
+
+static void onConvergedCallback(StatementRef* stmts, int nStmts, AtomicallyVersion* convergedVersion) {
+    epochBegin();
+    const Trie* trie = dbGetClauseToStatementRef(db);
+    for (int i = 0; i < nStmts; i++) {
+        Statement* stmt = statementAcquire(db, stmts[i]);
+        if (stmt == NULL) { continue; }
+        VersionMap* vmaps[MAX_STMT_VMAPS];
+        int nVmaps = statementSnapshotVersionMaps(stmt, vmaps, MAX_STMT_VMAPS);
+        statementRelease(db, stmt);
+
+        for (int j = 0; j < nVmaps; j++) {
+            if (versionMapContains(vmaps[j], convergedVersion)) {
+                triggerReactionsForStatementVmap(stmts[i], vmaps[j], trie, true);
+            }
+            versionMapDropRef(vmaps[j]);
+        }
+    }
+    epochEnd();
+}
+
+static void onLookaheadWakeCallback(StatementRef* stmts, int nStmts, AtomicallyVersion* wakeVersion) {
+    epochBegin();
+    const Trie* trie = dbGetClauseToStatementRef(db);
+    for (int i = 0; i < nStmts; i++) {
+        Statement* stmt = statementAcquire(db, stmts[i]);
+        if (stmt == NULL) { continue; }
+        VersionMap* vmaps[MAX_STMT_VMAPS];
+        int nVmaps = statementSnapshotVersionMaps(stmt, vmaps, MAX_STMT_VMAPS);
+        statementRelease(db, stmt);
+
+        for (int j = 0; j < nVmaps; j++) {
+            if (versionMapContains(vmaps[j], wakeVersion)) {
+                triggerReactionsForStatementVmap(stmts[i], vmaps[j], trie, false);
+            }
+            versionMapDropRef(vmaps[j]);
+        }
+    }
+    epochEnd();
 }
 
 static void Notify(Clause* toNotify) {
@@ -1351,21 +1497,21 @@ bool discardIfDeadRunWhen(WorkQueueItem item) {
     bool whenAlive = statementIsAlive(db, item.runWhen.when);
     bool stmtAlive = statementRefIsNull(item.runWhen.stmt) ||
         statementIsAlive(db, item.runWhen.stmt);
-    if (whenAlive && stmtAlive) { return false; }
+    bool vmapValid = item.runWhen.whenKind == WHEN_CONVERGED
+        ? versionMapIsCurrent(item.runWhen.vmap)
+        : versionMapNotSuperseded(item.runWhen.vmap);
+    if (whenAlive && stmtAlive && vmapValid) { return false; }
 
-    Statement* when = statementAcquire(db, item.runWhen.when);
-    if (when != NULL) {
-        dbInflightDecr(db, when);
-        statementRelease(db, when);
-    }
     if (!statementRefIsNull(item.runWhen.stmt)) {
         Statement* stmt = statementAcquire(db, item.runWhen.stmt);
         if (stmt != NULL) {
-            dbInflightDecr(db, stmt);
             statementQueuedReactionsDecr(stmt);
             statementRelease(db, stmt);
         }
     }
+    versionMapInflightDecr(db, item.runWhen.inflightVmap);
+    versionMapDropRef(item.runWhen.vmap);
+    versionMapDropRef(item.runWhen.inflightVmap);
     clauseFree(item.runWhen.whenPattern);
     return true;
 }
@@ -1376,13 +1522,12 @@ void runWorkItem(WorkQueueItem item) {
 
         Statement* stmt;
         stmt = dbInsertOrReuseStatement(db, item.assert.clause,
-                                        0, NULL, 0,
+                                        0, NULL, false,
                                         item.assert.sourceFileName,
                                         item.assert.sourceLineNumber,
                                         MATCH_REF_NULL, NULL, NULL,
                                         NULL);
         if (stmt != NULL) {
-            dbInflightDecr(db, stmt);
             statementRelease(db, stmt);
         }
         free(item.assert.sourceFileName);
@@ -1396,7 +1541,8 @@ void runWorkItem(WorkQueueItem item) {
     } else if (item.op == RUN_WHEN) {
         /* printf("  when: %d:%d; stmt: %d:%d\n", item.run.when.idx, item.run.when.gen, */
         /*        item.run.stmt.idx, item.run.stmt.gen); */
-        runWhenBlock(item.runWhen.when, item.runWhen.whenPattern, item.runWhen.stmt);
+        runWhenBlock(item.runWhen.when, item.runWhen.whenPattern, item.runWhen.stmt,
+                     item.runWhen.vmap, item.runWhen.inflightVmap, item.runWhen.whenKind);
         clauseFree(item.runWhen.whenPattern);
 
     } else if (item.op == RUN_SUBSCRIBE) {
@@ -1488,6 +1634,8 @@ int main(int argc, char** argv) {
     // Set up database.
     db = dbNew();
     dbSetOnInsertCallback(db, reactToNewStatement);
+    dbSetOnConvergedCallback(db, onConvergedCallback);
+    dbSetOnLookaheadWakeCallback(db, onLookaheadWakeCallback);
 
     workerInitQueues();
     blockStatsInit();

@@ -2,6 +2,8 @@
 #define DB_H
 
 #include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "trie.h"
 
@@ -11,6 +13,13 @@ typedef struct Db Db;
 
 typedef struct AtomicallyVersion AtomicallyVersion;
 typedef struct Atomically Atomically;
+typedef struct VersionMap VersionMap;
+
+typedef enum WhenKind {
+    WHEN_NORMAL = 0,
+    WHEN_NONATOMIC = 1,
+    WHEN_CONVERGED = 2
+} WhenKind;
 
 typedef struct Destructor Destructor;
 Destructor* destructorNew(void (*fn)(void*), void* arg);
@@ -50,6 +59,25 @@ typedef union MatchRef {
 #define MATCH_REF_NULL ((MatchRef) { .gen = 0, .idx = 0 })
 #define matchRefIsNull(ref) ((ref).idx == 0)
 
+// VersionMap
+// ----------
+
+VersionMap* versionMapRef(VersionMap* map);
+void versionMapDropRef(VersionMap* map);
+VersionMap* versionMapSingleton(AtomicallyVersion* v);
+bool versionMapEqual(const VersionMap* a, const VersionMap* b);
+bool versionMapCompatible(const VersionMap* a, const VersionMap* b);
+VersionMap* versionMapMerge(const VersionMap* a, const VersionMap* b);
+bool versionMapIsCurrent(const VersionMap* map);
+bool versionMapNotSuperseded(const VersionMap* map);
+bool versionMapWithinLookahead(const VersionMap* map);
+bool versionMapContains(const VersionMap* map, const AtomicallyVersion* v);
+AtomicallyVersion* versionMapInnermost(const VersionMap* map);
+AtomicallyVersion* versionMapFindAtomically(const VersionMap* map, const Atomically* a);
+void versionMapInflightIncr(VersionMap* map);
+void versionMapInflightDecr(Db* db, VersionMap* map);
+VersionMap* versionMapNextVersions(Db* db, const VersionMap* map);
+
 // Statement
 // ---------
 
@@ -70,17 +98,20 @@ StatementRef statementRef(Db* db, Statement* stmt);
 
 // Getters:
 Clause* statementClause(Statement* stmt);
-// Borrowed immutable arrays, valid while the statement/match is acquired.
-AtomicallyVersion* const* statementAtomicallyVersions(Statement* stmt, int* count);
+// Returns true iff at least one active detail on stmt has a VersionMap
+// whose keys are all at latestConverged (including empty/unversioned).
 bool statementAtomicallyHasConverged(Statement* stmt);
 char* statementSourceFileName(Statement* stmt);
 int statementSourceLineNumber(Statement* stmt);
 
+// Copies the distinct VersionMaps currently supporting this statement into
+// outMaps (up to maxMaps), retaining a ref on each. Caller must call
+// versionMapDropRef on each returned element.
+int statementSnapshotVersionMaps(Statement* stmt, VersionMap** outMaps, int maxMaps);
+
 int statementIncompleteChildMatchesCount(Db* db, Statement* stmt);
 void statementQueuedReactionsIncr(Statement* stmt);
 void statementQueuedReactionsDecr(Statement* stmt);
-
-void statementAddDestructor(Statement* stmt, Destructor* d);
 
 void statementDecrParentCountAndMaybeRemoveSelf(Db* db, Statement* stmt);
 void statementKeepExpired(Db* db, Statement* stmt, uint64_t keepGeneration);
@@ -98,12 +129,14 @@ void matchRelease(Db* db, Match* m);
 
 bool matchCheck(Db* db, MatchRef ref);
 
-AtomicallyVersion* const* matchAtomicallyVersions(Match* m, int* count);
+WhenKind matchWhenKind(Match* m);
+// Returns a retained reference to match's bodyVmap (may be NULL for empty).
+// Caller must call versionMapDropRef.
+VersionMap* matchBodyVersionMap(Match* m);
 
 void matchAddDestructor(Match* m, Destructor* d);
 
 bool matchIsAlive(Match* m);
-void matchCompleted(Match* m);
 void matchRemoveSelf(Db* db, Match* m);
 
 MatchRef matchRef(Db* db, Match* m);
@@ -113,7 +146,7 @@ MatchRef matchRef(Db* db, Match* m);
 
 typedef struct Clause Clause;
 
-Db* dbNew();
+Db* dbNew(void);
 const Trie* dbGetClauseToStatementRef(Db* db);
 
 typedef struct ResultSet {
@@ -130,86 +163,76 @@ ResultSet* dbQuery(Db* db, Clause* pattern);
 // Query an already-pinned immutable trie snapshot (caller must be in an epoch).
 ResultSet* dbQueryTrie(const Trie* trie, Clause* pattern);
 
-typedef void (*DbOnInsertFn)(StatementRef ref, const Trie* prevTrie);
+typedef void (*DbOnInsertFn)(StatementRef ref, VersionMap* vmap, const Trie* prevTrie);
+typedef void (*DbOnConvergedFn)(StatementRef* stmts, int nStmts, AtomicallyVersion* convergedVersion);
+typedef void (*DbOnLookaheadWakeFn)(StatementRef* stmts, int nStmts, AtomicallyVersion* wakeVersion);
 void dbSetOnInsertCallback(Db* db, DbOnInsertFn onInsert);
+void dbSetOnConvergedCallback(Db* db, DbOnConvergedFn onConverged);
+void dbSetOnLookaheadWakeCallback(Db* db, DbOnLookaheadWakeFn onLookaheadWake);
 
-// Resolve the key before taking parent locks. Copies key if needed; the
-// returned arena is owned by the DB and is never freed.
-Atomically* dbGetOrCreateAtomically(Db* db, const char* key, int64_t timeout);
+// Resolve or create an Atomically sequence by key.
+Atomically* dbGetOrCreateAtomically(Db* db, const char* key);
 
-bool dbAtomicallyVersionHasConverged(AtomicallyVersion* atomicallyVersion);
+// Allocate a fresh -init version on `atomically`.
+// Returns a retained Singleton VersionMap { atomically -> initVer } with
+// inflightCount = 1 owned by the caller (caller must call
+// versionMapInflightDecr after statement insertion or empty clear).
+VersionMap* dbAcquireInitVersion(Db* db, Atomically* atomically);
+
+// Resolve the -next version (`curVer + 1`) for `atomically` given `match`.
+// Returns a retained Singleton VersionMap { atomically -> nextVer }, or
+// NULL if the -next is stale (already converged or owned by -init) and
+// should be dropped. Records the version on `match` so inflightCount is
+// held until match finishes.
+VersionMap* dbAcquireNextVersion(Db* db, Atomically* atomically, Match* match,
+                                 bool* outDropped, const char** outError);
+
 int dbAtomicallyVersionInflightCount(AtomicallyVersion* atomicallyVersion);
 int dbAtomicallyVersionNumber(AtomicallyVersion* atomicallyVersion);
 const char* dbAtomicallyVersionKey(AtomicallyVersion* atomicallyVersion);
+Atomically* dbAtomicallyVersionAtomically(AtomicallyVersion* atomicallyVersion);
+int dbAtomicallyLatestConverged(Atomically* atomically);
+// Returns true if this sequence key currently has an unconverged version in flight.
+bool dbAtomicallyHasPending(Db* db, const char* key);
 
-void dbInflightIncr(Statement* stmt);
-void dbInflightDecr(Db* db, Statement* stmt);
-void dbAtomicallyVersionInflightIncr(AtomicallyVersion* atomicallyVersion);
-void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* atomicallyVersion);
-
-// Note: once you call this, ownership of `clause` transfers to the
-// DB, which then becomes responsible for freeing it later.
+// Inserts a new statement or adds a new StatementDetails entry to an existing
+// statement with the same clause. Takes ownership of `clause`.
 //
-// Pass a null MatchRef for `parent` if this is an assertion.
+// `vmap` is borrowed (NULL means empty/unversioned). `isNonAtomicChild` marks
+// child statements emitted via `-nonatomically` so match pinning does not
+// propagate versions to them.
 //
-// The new Statement is returned acquired and needs to be released by
-// the caller. The statement is already queryable when this returns,
-// so we must install `destructor` and any destructors from
-// `inheritDestructorsFromMatch` before that publication. Returns NULL
-// if no new statement was created.
-//
-// atomicallyVersions is a set (no duplicate pointers); creation copies it.
-// The caller retains destructor across this call. A new statement acquires
-// its own reference before becoming visible to queries and child matches.
-//
-// inheritDestructorsFromMatch is an acquired match whose resources
-// should be retained without making the new statement its child (used
-// for independent Holds).
+// Returns an acquired Statement* if a brand new Statement was created (caller
+// must call statementRelease), or NULL if reused or aborted.
+// Sets *outReusedStatementRef when an existing statement was reused.
 Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
-                                    long keepMs, AtomicallyVersion* const* atomicallyVersions,
-                                    int atomicallyVersionsCount,
+                                    long keepMs, VersionMap* vmap,
+                                    bool isNonAtomicChild,
                                     const char* sourceFileName, int sourceLineNumber,
-                                    MatchRef parent, Destructor* destructor, Match* inheritDestructorsFromMatch,
+                                    MatchRef parent, Destructor* destructor,
+                                    Match* inheritDestructorsFromMatch,
                                     StatementRef* outReusedStatementRef);
 
-// Call when you're about to begin a match (i.e., evaluating the body
-// of a When) -- creates the Match object that you'll attach any
-// emitted Statements to. The worker thread is stored with the Match
-// so that the thread can be interrupted if the match is
-// destroyed.
-// 
-// The new Match is returned acquired and needs to be released by the
-// caller.
+// Either pins an existing live Match for `parents[0..nParents-1]` with `vmap`
+// (setting *outDidPin = true and returning NULL) or spawns a new live Match
+// (returning an acquired Match*, caller must release).
 //
-// On successful attachment:
-// Inherit the union of the parents' versions, or replace them with a fresh
-// pinned version if freshAtomically is non-NULL. The caller owns one inflight
-// operation in every version and must decrement each when the match finishes.
-Match* dbInsertMatch(Db* db, int nParents, StatementRef parents[],
-                     Atomically* freshAtomically,
-                     int workerThreadIndex);
+// Takes ownership of ONE inflightCount on `inflightVmap` (if non-NULL) in all
+// cases EXCEPT when it returns NULL with *outDidPin == false (aborted/duplicate,
+// in which case the caller must call versionMapInflightDecr(db, inflightVmap)).
+Match* dbInsertOrPinMatch(Db* db, int nParents, StatementRef parents[],
+                          VersionMap* vmap, VersionMap* inflightVmap,
+                          WhenKind whenKind, int workerThreadIndex,
+                          bool* outDidPin);
+
+// Call when a Match finishes evaluating its Tcl body. Marks isCompleted = true,
+// drains pendingPins (propagating to atomic child statements), discharges all
+// held inflight counts, and removes the match if all its vmaps were reaped.
+void dbFinishMatch(Db* db, Match* match);
 
 void dbRetractStatements(Db* db, Clause* pattern);
 
 // Remove this match's ownership of ref. Returns whether any edges were removed.
 bool matchRetractStatement(Db* db, Match* match, StatementRef ref);
-
-// If `version` is negative, then this statement will always stomp the
-// previous version.
-//
-// Note: once you call this, ownership of `clause` transfers to the
-// DB, which then becomes responsible for freeing it later.
-//
-// The new Statement is returned acquired and needs to be released by
-// the caller. destructor and inheritDestructorsFromMatch attach resource ownership
-// before publication; either may be NULL. Returns NULL if no new statement
-// was created.
-Statement* dbHoldStatement(Db* db,
-                           const char* key, double version,
-                           Clause* clause, long keepMs,
-                           const char* sourceFileName, int sourceLineNumber,
-                           Destructor* destructor, Match* inheritDestructorsFromMatch,
-                           StatementRef* outOldStatement);
-bool dbHoldHasQueuedReactions(Db* db, const char* key);
 
 #endif

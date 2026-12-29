@@ -31,10 +31,9 @@ extern void installLocalStdoutAndStderr(int stdoutfd, int stderrfd);
 // TODO: declare these in folk.h or something.
 extern Db* db;
 extern void trace(const char* format, ...);
-extern void HoldStatementGlobally(const char *key, double version,
+extern void InitStatementGlobally(const char *key,
                                   Clause *clause, long keepMs, Destructor* destructor,
                                   const char *sourceFileName, int sourceLineNumber);
-extern void dbGarbageCollectAtomicallys(Db* db, int64_t now);
 
 // How many ms are in each tick? You probably want this to be less
 // than half of 16ms (1 frame).
@@ -115,13 +114,6 @@ void sysmon() {
     // signal those workers now to forcibly terminate them.
     workerCancelPending();
 
-    // Fifth: reap Atomically versions / attached statements that
-    // haven't had a new convergence in 'a long time'.
-    if (currentTick % 20 == 0) { // every 60ms or so.
-        int64_t nowNs = timestamp_get(CLOCK_MONOTONIC);
-        dbGarbageCollectAtomicallys(db, nowNs);
-    }
-
     ///////////////////////////////////
     if (currentMs < 1000) { return; }
     // Don't do the management tasks after this if the system isn't
@@ -170,22 +162,22 @@ void sysmon() {
     // in the queue so superseded ticks cannot pile up.
     int64_t timeNs = timestamp_get(CLOCK_REALTIME);
 
-    if (!dbHoldHasQueuedReactions(db, "internal-time")) {
+    if (!dbAtomicallyHasPending(db, "internal-time")) {
         Clause* internalTimeClause = clauseFormat(
             "sysmon.c claims the internal time is %f",
             (double)timeNs / 1000000000.0);
-        HoldStatementGlobally("internal-time", currentTick,
+        InitStatementGlobally("internal-time",
                               internalTimeClause, 0, NULL,
                               "sysmon.c", __LINE__);
     }
 
     if (currentTick - lastClockTimeTick >= 3 &&
-        !dbHoldHasQueuedReactions(db, "clock-time")) {
+        !dbAtomicallyHasPending(db, "clock-time")) {
         lastClockTimeTick = currentTick;
         Clause* clockTimeClause = clauseFormat(
             "sysmon.c claims the clock time is %f",
             (double)timeNs / 1000000000.0);
-        HoldStatementGlobally("clock-time", currentTick,
+        InitStatementGlobally("clock-time",
                               clockTimeClause, 0, NULL,
                               "sysmon.c", __LINE__);
     }
@@ -252,11 +244,11 @@ static void checkRam() {
     int selfRamMb = ru.ru_maxrss / (1024 * 1024);
 #endif
 
-    HoldStatementGlobally("selfRam", tick,
+    InitStatementGlobally("selfRam",
                           clauseFormat("sysmon.c claims %s has self RAM usage %d MB",
                                        thisNode, selfRamMb),
                           0, NULL, "sysmon.c", __LINE__);
-    HoldStatementGlobally("totalRam", tick,
+    InitStatementGlobally("totalRam",
                           clauseFormat("sysmon.c claims %s has available RAM %d MB of %d MB",
                                        thisNode, freeRamMb, totalRamMb),
                           0, NULL, "sysmon.c", __LINE__);

@@ -3,7 +3,7 @@ Assert! when we are on {
     When we are on {
         set tick 0
         while true {
-            Hold! [list Claim the local tick is $tick]
+            Claim -init -key local-tick the local tick is $tick
             incr tick
             sleep 0.1
         }

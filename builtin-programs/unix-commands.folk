@@ -29,8 +29,8 @@ When /someone/ wishes /p/ runs Unix command /command/ with arguments /args/ {
 	} on error e {
 		puts "Failed to open '$command': $e"
 
-		Hold! -key $errorKeyName \
-			Claim $p has Unix error output $e
+		Claim -init -key $errorKeyName \
+			$p has Unix error output $e
 
 		return
 	}
@@ -62,8 +62,8 @@ When /someone/ wishes /p/ runs Unix command /command/ with arguments /args/ {
 				set accumulatedLines [lrange $accumulatedLines end-$maxLinesEndIndex end]
 			}
 
-			Hold! -key $outputKeyName \
-				Claim $p has Unix output lines $accumulatedLines
+			Claim -init -key $outputKeyName \
+				$p has Unix output lines $accumulatedLines
 		}
 
 		if {[eof $fd]} {
@@ -73,15 +73,15 @@ When /someone/ wishes /p/ runs Unix command /command/ with arguments /args/ {
 			if {$tail ne ""} {
 				set accumulatedLines [concat $accumulatedLines [list $tail]]
 
-				Hold! -key $outputKeyName \
-					Claim $p has Unix output lines $accumulatedLines
+				Claim -init -key $outputKeyName \
+					$p has Unix output lines $accumulatedLines
 			}
 
 			if {[catch {close $fd} err]} {
 				puts "Close error for '$command': $err"
 
-				Hold! -key $errorKeyName \
-					Claim $p has Unix error output $err
+				Claim -init -key $errorKeyName \
+					$p has Unix error output $err
 			}
 
 			break

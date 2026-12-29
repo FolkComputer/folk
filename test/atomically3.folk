@@ -1,17 +1,20 @@
-When the clock time is /t/ {
-    sleep 0.5
-    Claim the derived clock time is $t
+Claim -init -key clock-step the step is 0
+
+When the step is /s/ {
+    sleep 0.2
+    Claim the derived step is $s
 }
 
-Hold! the number of clock impulses is 0
-When the derived clock time is /t/ {
-    set n [dict get [QueryOne! the number of clock impulses is /n/] n]
-    Hold! the number of clock impulses is [+ $n 1]
+Say -init -key impulses the number of step impulses is 0
+When -converged the derived step is /s/ {
+    set n [dict get [QueryOne! the number of step impulses is /n/] n]
+    Say -init -key impulses the number of step impulses is [+ $n 1]
+    Claim -next the step is [+ $s 1]
 }
 
-sleep 5
+sleep 2.0
 
-set n [dict get [QueryOne! the number of clock impulses is /n/] n]
+set n [dict get [QueryOne! the number of step impulses is /n/] n]
 puts $n
 
 assert {$n > 5}

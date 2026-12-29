@@ -32,18 +32,18 @@ Assert! when /_this/ has program code /programCode/ {
         # We don't have Collect available in boot.folk yet, since it's
         # implemented in userspace, so we can't do the queries. Just
         # run it always.
-        SayWithSource $_this 1 0 {} {} \
+        SayWithSource $_this 1 0 nonatomic {} {} \
             when $programCode with environment [list [list this $_this]]
         return
     }
 
     When /nobody/ wishes program $_this does not run {
         When /nobody/ wishes program $_this is replaced with /...anything/ {
-            SayWithSource $_this 1 0 {} {} \
+            SayWithSource $_this 1 0 nonatomic {} {} \
                 when $programCode with environment [list [list this $_this]]
         }
         When /someone/ wishes program $_this is replaced with /...replacedOpts/ {
-            SayWithSource $_this 1 0 {} {} \
+            SayWithSource $_this 1 0 nonatomic {} {} \
                 when [dict get $replacedOpts code] with environment [list [list this $_this]]
         }
     }
@@ -61,9 +61,9 @@ local proc LoadProgram! {programFilename} {
         close $efd
     }
 
-    Hold! -on boot.folk -key [list $programFilename code] \
+    Claim -init -on boot.folk -key [list $programFilename code] \
         -keep 100ms \
-        Claim $programFilename has program code $code
+        $programFilename has program code $code
 }
 foreach programFilename [list {*}[glob -nocomplain builtin-programs/*.folk] \
                              {*}[glob -nocomplain builtin-programs/*/*.folk] \

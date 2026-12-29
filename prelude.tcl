@@ -188,9 +188,7 @@ proc evaluateBlock {whenBody envStack} {
         set this $([info exists ::this] ? $::this : [lindex $errorInfo 1])
         puts stderr "\nError while running $this: $err\n  [errorInfo $err $errorInfo]"
         if {[__isInSubscription]} {
-            # Can't Say inside of a subscription, so Hold! instead
-            # (TODO: might be a better way?)
-            Hold! -key $this-error -on $this $this has error $err with info $opts
+            Say -init -on $this -key $this-error $this has error $err with info $opts
         } else {
             Say -nonatomically $this has error $err with info $opts
         }
@@ -216,7 +214,7 @@ proc Supervise {body} {
     set env [list {*}$environment [dict create __superviseMatch $match \
         __superviseBody $body __superviseSource $source]]
     while true {
-        set rule [SayWithSource {*}$source 0 {} {} when $wrapper with environment $env]
+        set rule [SayWithSource {*}$source 0 nonatomic {} {} when $wrapper with environment $env]
         if {$rule eq ""} { return }
         try -signal {
             while {![llength [set finished [QuerySimple! false Supervised $rule returned /outcome/]]]} {
@@ -354,107 +352,29 @@ namespace eval ::library {
 
 proc baretime body { string map {" microseconds per iteration" ""} [uplevel 1 [list time $body]] }
 
-proc Hold! {args} {
-    set this [uplevel 1 {expr {[info exists this] ? $this : "<unknown>"}}]
-
-    set on $this
-    set key [list]
-    set version -1
-    set clause [list]
-    set keepMs 0
-    set destructorCode {}
-    set isNonCapturing false
-    set saveHold false
-    set retainResources false
-    for {set i 0} {$i < [llength $args]} {incr i} {
-        set arg [lindex $args $i]
-        if {$arg eq "-on"} {
-            incr i; set on [lindex $args $i]
-        } elseif {$arg eq "-key"} {
-            incr i; set key [lindex $args $i]
-        } elseif {$arg eq "-keep"} { # e.g., -keep 3ms
-            incr i; set keep [lindex $args $i]
-            if {[string match {*ms} $keep]} {
-                set keepMs [string range $keep 0 end-2]
-            } else {
-                error "Hold!: invalid keep value: $keep"
-            }
-        } elseif {$arg eq "-source"} { # e.g., -source {builtin-programs/cool.folk 3}
-            incr i; lassign [lindex $args $i] filename lineno
-        } elseif {$arg eq "-destructor"} {
-            incr i; set destructorCode [lindex $args $i]
-        } elseif {$arg eq "-version"} {
-            incr i; set version [lindex $args $i]
-        } elseif {$arg eq "-noncapturing"} {
-            set isNonCapturing true
-        } elseif {$arg eq "-save"} {
-            set saveHold true
-        } elseif {$arg eq "--"} {
-            incr i; lappend clause {*}[lrange $args $i end]
-            break
-        } else {
-            lappend clause $arg
-        }
-    }
-    if {[llength $clause] == 1 && [lindex $clause 0] == ""} {
-        set clause ""
-    } elseif {[llength $clause] == 1} {
-        # Hold! { ... body ... }
-        set body [lindex $clause 0]
-        # HACK: if we have a capturing body `Hold! {...}`, then we
-        # retain resources by default (unlike when we Hold! a plain
-        # statement), because the body may use any destructor-bound
-        # resource, so we need to keep them all alive just in case (so
-        # the held statement must inherit the current Match's
-        # destructor set).
-        if {!$isNonCapturing} { set retainResources true }
-
-        if {$isNonCapturing} {
-            set envStack {}
-        } else {
-            set envStack [uplevel captureEnvStack]
-        }
-        lassign [info source $body] filename lineno
-        set clause [list when $body with environment $envStack]
-    } elseif {[llength $clause] > 1} {
-        if {[lindex $clause 0] eq "Claim"} {
-            set clause [list $this claims {*}[lrange $clause 1 end]]
-        } elseif {[lindex $clause 0] eq "Wish"} {
-            set clause [list $this wishes {*}[lrange $clause 1 end]]
-        }
-    }
-
-    if {![info exists filename] || ![info exists lineno]} {
-        set frame [info frame -1]
-        set filename [dict get $frame file]
-        set lineno [dict get $frame line]
-    }
-
-    if {$saveHold} {
-        Notify: save hold on $on with key $key clause $clause
-    }
-
-    set key [list $on {*}$key]
-
-    tailcall HoldStatementGlobally! \
-        $key $version $clause $keepMs $destructorCode \
-        $filename $lineno $retainResources
-}
-
 proc Say {args} {
     set callerInfo [info frame -1]
     set sourceFileName [dict get $callerInfo file]
     set sourceLineNumber [dict get $callerInfo line]
 
     set keepMs 0
-    set atomicallyVersion [__currentAtomicallyVersion]
+    set atomicMode "inherit"
+    set atomicKey ""
+    set hasKey false
+    set hasOn false
+    set on ""
+    set saveHold false
     set destructorCode {}
 
     set pattern [list]
     set isWith false
     for {set i 0} {$i < [llength $args]} {incr i} {
         set term [lindex $args $i]
-        if {$term eq {-keep}} { # e.g., -keep 3ms
+        if {$term eq "--"} {
+            incr i
+            lappend pattern {*}[lrange $args $i end]
+            break
+        } elseif {$term eq {-keep}} { # e.g., -keep 3ms
             incr i
             set keep [lindex $args $i]
             if {[string match {*ms} $keep]} {
@@ -463,7 +383,30 @@ proc Say {args} {
                 error "Say: invalid keep value [string range $keep 0 end]"
             }
         } elseif {$term eq "-nonatomically"} {
-            set atomicallyVersion {}
+            if {$atomicMode ne "inherit"} {
+                error "Say: cannot combine -nonatomically with -$atomicMode"
+            }
+            set atomicMode "nonatomic"
+        } elseif {$term eq "-init"} {
+            if {$atomicMode ne "inherit"} {
+                error "Say: cannot combine -init with -$atomicMode"
+            }
+            set atomicMode "init"
+        } elseif {$term eq "-next"} {
+            if {$atomicMode ne "inherit"} {
+                error "Say: cannot combine -next with -$atomicMode"
+            }
+            set atomicMode "next"
+        } elseif {$term eq "-key"} {
+            incr i
+            set atomicKey [lindex $args $i]
+            set hasKey true
+        } elseif {$term eq "-on"} {
+            incr i
+            set on [lindex $args $i]
+            set hasOn true
+        } elseif {$term eq "-save"} {
+            set saveHold true
         } elseif {$term eq "-destructor"} {
             incr i
             set destructorCode [lindex $args $i]
@@ -482,9 +425,35 @@ proc Say {args} {
             lset args $i+1 [list applyBlock $handler $envStack]
         }
     }
+    if {($hasKey || $hasOn || $saveHold) && $atomicMode ne "init" && $atomicMode ne "next"} {
+        error "Say: -key/-on/-save can only be used with -init or -next"
+    }
+
+    # Explicit empty clear: `Say -init/-next -key $k {}`, `Claim -init/-next -key $k {}`,
+    # or `Wish -init/-next -key $k {}`.
+    if {([llength $pattern] == 1 && [lindex $pattern 0] eq "") ||
+        ([llength $pattern] == 3 &&
+         ([lindex $pattern 1] eq "claims" || [lindex $pattern 1] eq "wishes") &&
+         [lindex $pattern 2] eq "")} {
+        set pattern [list]
+    }
+
+    set rawKey $atomicKey
+    if {$hasOn || $saveHold} {
+        if {!$hasOn} {
+            set on [uplevel 1 {expr {[info exists this] ? $this : "<unknown>"}}]
+        }
+        set atomicKey [list $on {*}$rawKey]
+    }
+
+    if {$saveHold} {
+        Notify: save hold on $on with key $rawKey clause $pattern
+    }
+
     tailcall SayWithSource $sourceFileName $sourceLineNumber \
         $keepMs \
-        $atomicallyVersion \
+        $atomicMode \
+        $atomicKey \
         $destructorCode \
         {*}$pattern
 }
@@ -552,7 +521,13 @@ proc When {args} {
     set isNonCapturing false
     set isSerially false
     set keepMs 0
-    set atomicallyVersion "default"
+    set whenKind "normal"
+    set sayAtomicMode "inherit"
+    set atomicKey ""
+    set hasKey false
+    set hasOn false
+    set on ""
+    set saveHold false
 
     set pattern [list]
     for {set i 0} {$i < [llength $args]} {incr i} {
@@ -575,44 +550,43 @@ proc When {args} {
                 ![string is integer -strict $keepMs] || $keepMs < 0} {
                 error "When: invalid keep value: $keep"
             }
-        } elseif {$term eq "-atomically"} {
-            # Defer key construction until after the loop so the key
-            # uses the full pattern, not just the terms parsed before
-            # `-atomically` appeared.
-            set atomicallyVersion "fresh-from-full-pattern"
-        } elseif {$term eq "-atomicallyInherit"} {
-            set atomicallyVersion [__currentAtomicallyVersion]
-        } elseif {$term eq "-atomicallyWithKey"} {
-            incr i
-            set key [lindex $args $i]
-            set atomicallyVersion [list "fresh" $key]
         } elseif {$term eq "-nonatomically"} {
-            set atomicallyVersion {}
+            if {$whenKind ne "normal"} {
+                error "When: cannot combine -nonatomically with -$whenKind"
+            }
+            set whenKind "nonatomic"
+        } elseif {$term eq "-converged"} {
+            if {$whenKind ne "normal"} {
+                error "When: cannot combine -converged with -$whenKind"
+            }
+            set whenKind "converged"
+        } elseif {$term eq "-init"} {
+            if {$sayAtomicMode ne "inherit"} {
+                error "When: cannot combine -init with -$sayAtomicMode"
+            }
+            set sayAtomicMode "init"
+        } elseif {$term eq "-next"} {
+            if {$sayAtomicMode ne "inherit"} {
+                error "When: cannot combine -next with -$sayAtomicMode"
+            }
+            set sayAtomicMode "next"
+        } elseif {$term eq "-key"} {
+            incr i
+            set atomicKey [lindex $args $i]
+            set hasKey true
+        } elseif {$term eq "-on"} {
+            incr i
+            set on [lindex $args $i]
+            set hasOn true
+        } elseif {$term eq "-save"} {
+            set saveHold true
         } else {
             lappend pattern $term
         }
     }
 
-    if {$atomicallyVersion eq "fresh-from-full-pattern"} {
-        set key [list [uplevel set this] $sourceInfo $pattern]
-        set atomicallyVersion [list "fresh" $key]
-    }
-
-    if {$atomicallyVersion eq "default"} {
-        # HACK: Default atomically on certain patterns:
-        set ampersand [lsearch -exact $pattern &]
-        set firstPattern [lrange $pattern 0 [expr {$ampersand < 0 ? [llength $pattern]-1 : $ampersand-1}]]
-        if {([lrange $firstPattern 1 end-1] eq {has camera slice} ||
-             ([llength $firstPattern] == 8 &&
-              [lrange $firstPattern 1 3] eq {has camera slice} &&
-              [lrange $firstPattern 5 6] eq {with width}) ||
-             [lrange $firstPattern 0 end-1] eq {the clock time is})} {
-
-            set key [list [uplevel set this] $sourceInfo $pattern]
-            set atomicallyVersion [list "fresh" $key]
-        } else {
-            set atomicallyVersion [__currentAtomicallyVersion]
-        }
+    if {($hasKey || $hasOn || $saveHold) && $sayAtomicMode ne "init" && $sayAtomicMode ne "next"} {
+        error "When: -key/-on/-save can only be used with -init or -next"
     }
 
     if {$isNonCapturing} {
@@ -634,29 +608,45 @@ proc When {args} {
     }
 
     set whenOptions {}
-    if {[llength $atomicallyVersion] == 2 &&
-        [lindex $atomicallyVersion 0] eq "fresh"} {
-        set whenOptions [list -atomicallyWithKey [lindex $atomicallyVersion 1]]
-        if {[info exists keep]} { lappend whenOptions -keep $keep }
-        set atomicTimeout [expr {([info exists keep] ? $keepMs : 100) * 1000000}]
-        # For a fresh atomic version, keep controls its timeout, not the
-        # lifetime of the rule statement. Zero disables atomic expiry.
-        set keepMs 0
-        set atomicallyVersion {}
+    if {$whenKind eq "converged"} {
+        set whenOptions [list -converged]
+    } elseif {$whenKind eq "nonatomic"} {
+        set whenOptions [list -nonatomically]
     }
 
     lassign [desugarWhen $pattern $body $whenOptions] statement boundVars whenOptions
     if {$whenOptions ne {}} {
-        # The runtime consumes this metadata before attaching the match and
-        # removes the frame before evaluation, so nested rules don't capture it.
-        set metadata [list __atomicallyKey [lindex $whenOptions 1]]
-        if {[info exists keep]} { lappend metadata $atomicTimeout }
-        lappend envStack $metadata
+        # No `&` join consumed the option: attach it as a metadata frame on
+        # this leaf When so the C runtime knows its WhenKind.
+        set opt [lindex $whenOptions 0]
+        if {$opt eq "-converged"} {
+            lappend envStack [list __whenKind converged]
+        } elseif {$opt eq "-nonatomically"} {
+            lappend envStack [list __whenKind nonatomic]
+        }
     }
     lappend statement $envStack
 
+    set rawKey $atomicKey
+    if {$hasOn || $saveHold} {
+        if {!$hasOn} {
+            set on [uplevel 1 {expr {[info exists this] ? $this : "<unknown>"}}]
+        }
+        set atomicKey [list $on {*}$rawKey]
+    }
+
+    if {$saveHold} {
+        Notify: save hold on $on with key $rawKey clause $statement
+    }
+
+    # Capturing `When -init` retains resources from the enclosing match so
+    # captured pointers survive parent match teardown.
+    if {$sayAtomicMode eq "init" && !$isNonCapturing} {
+        set sayAtomicMode "init-retain"
+    }
+
     tailcall SayWithSource {*}$sourceInfo \
-        $keepMs $atomicallyVersion {} \
+        $keepMs $sayAtomicMode $atomicKey {} \
         {*}$statement
 }
 proc Subscribe: {args} {
@@ -667,7 +657,7 @@ proc Subscribe: {args} {
     set envStack [uplevel captureEnvStack]
 
     tailcall SayWithSource {*}$sourceInfo \
-        0 {} {} \
+        0 nonatomic {} {} \
         subscribe {*}$pattern $body with environment $envStack
 }
 proc Notify: {args} {

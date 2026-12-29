@@ -170,7 +170,7 @@ When /someone/ wishes to detect laser blobs &\
         set threshold 250
         set blobs [$blobdetectLib detect $grayFrame $threshold]
     }]
-    Hold! {
+    When -init -key laser-blobs {
         Claim the blob detection time is $blobTime
         foreach blob $blobs {
             Claim laser blob [dict get $blob id] has center [dict get $blob center] size [dict get $blob size]

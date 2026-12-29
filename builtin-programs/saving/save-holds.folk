@@ -159,7 +159,7 @@ When /someone/ wishes to deserialize namespace hold with directory /directory/ {
         set holdDict [lrange $holds 1 end]
 
         dict for {key clause} $holdDict {
-            Hold! -on $canonicalName -key $key -- {*}$clause
+            Say -init -on $canonicalName -key $key -- {*}$clause
         }
 
         $savedHoldsLib loadHolds $canonicalName $holdDict

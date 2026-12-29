@@ -286,7 +286,7 @@ Claim the calibration initializer is [fn unrefinedCalibrateCameraAndProjector] w
 When /someone/ wishes to collect calibration pairs /pairs/ using measurements /measurements/ in session /session/ {
     fn collectNextPair! {index} {
         if {$index == [llength $pairs]} {
-            Hold! -key active-calibration {
+            When -init -key active-calibration {
                 Claim the calibration session $session is optimizing
                 When the calibration model library is /modelLib/ &\
                      the calibration matrix library is /matLib/ &\
@@ -305,36 +305,36 @@ When /someone/ wishes to collect calibration pairs /pairs/ using measurements /m
                         set calibrations [{*}$refineJointCalibration $modelLib $matLib $initializer $setter $poseSets]
                     }
                     if {![llength [Query! /someone/ wishes to collect calibration pairs $pairs using measurements $measurements in session $session]]} { return }
-                    if {$existingCalibrations ne {}} { Hold! -save -on calibration -key calibration {} }
+                    if {$existingCalibrations ne {}} { Claim -init -save -on calibration -key calibration {} }
                     foreach pair $pairs calibration $calibrations {
                         lassign $pair camera display
-                        Hold! -save -on calibration -key [list calibration $camera $display] \
-                            Claim a calibration from camera $camera to display $display is $calibration
+                        Claim -init -save -on calibration -key [list calibration $camera $display] \
+                            a calibration from camera $camera to display $display is $calibration
                     }
-                    Hold! -key session-complete Claim the calibration session $session is complete
+                    Claim -init -key session-complete the calibration session $session is complete
                 }
             }
             return
         }
         lassign [lindex $pairs $index] camera display
-        Hold! -on builtin-programs/calibrate/calibrate.folk -key collection-complete {}
-        Hold! -key active-calibration {
+        Claim -init -on builtin-programs/calibrate/calibrate.folk -key collection-complete {}
+        When -init -key active-calibration {
             Claim the calibration session $session is collecting camera $camera to display $display at index $index of [llength $pairs]
             Wish to calibrate camera $camera to display $display using measurements $measurements
             When the calibration collection completed run /run/ with /poses/ at /timestamp/ {
                 if {[dict get [lindex $poses 0] camera] ne $camera || [dict get [lindex $poses 0] display] ne $display} { return }
-                Hold! -key [list collected $camera $display] \
-                    Claim the calibration session $session collected camera $camera to display $display poses $poses at $timestamp
+                Claim -init -key [list collected $camera $display] \
+                    the calibration session $session collected camera $camera to display $display poses $poses at $timestamp
                 collectNextPair! $(1 + $index)
             }
         }
     }
-    Hold! -key session-complete {}
+    Claim -init -key session-complete {}
     collectNextPair! 0
     On unmatch {
-        Hold! -key active-calibration {}
-        Hold! -key session-complete {}
-        foreach pair $pairs { Hold! -key [list collected {*}$pair] {} }
+        Say -init -key active-calibration {}
+        Claim -init -key session-complete {}
+        foreach pair $pairs { Claim -init -key [list collected {*}$pair] {} }
     }
 }
 
@@ -371,6 +371,6 @@ When the calibration model library is /modelLib/ &\
     puts $calibration
     puts "."
 
-    Hold! -save -on calibration -key [list calibration $camera $display] \
-        Claim a calibration from camera $camera to display $display is $calibration
+    Claim -init -save -on calibration -key [list calibration $camera $display] \
+        a calibration from camera $camera to display $display is $calibration
 }

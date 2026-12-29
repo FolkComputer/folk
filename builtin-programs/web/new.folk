@@ -121,10 +121,10 @@ Wish the web server handles route "/new" with nav "<button>New program</button>"
   const ws = new FolkWS(document.getElementById('status'));
   ws.send(`
     On unmatch {
-      Hold! -on $this -key canv {}
-      Hold! -on $this -key geom {}
-      Hold! -on $this -key quad {}
-      Hold! -on $this -key code {}
+      Say -init -on $this -key canv {}
+      Say -init -on $this -key geom {}
+      Say -init -on $this -key quad {}
+      Say -init -on $this -key code {}
     }
   `);
 

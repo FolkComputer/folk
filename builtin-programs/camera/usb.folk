@@ -344,16 +344,16 @@ When camera /cameraPath/ has width /decompWidth/ height /decompHeight/ {
         set grayImage [$jpegLib jpegDecompressGray $jpeg \
                            $decompWidth $decompHeight \
                            [expr {int($ts * 1000)}]]
-        Hold! -key [list camera $cameraPath gray-frame] \
-            Claim camera $cameraPath has gray frame $grayImage at timestamp $ts \
+        Claim -init -key [list camera $cameraPath gray-frame] \
+            camera $cameraPath has gray frame $grayImage at timestamp $ts \
             -destructor [list $imageLib imageFree $grayImage]
     }
-    When -atomically camera $cameraPath has jpeg frame /jpeg/ at timestamp /ts/ {
+    When camera $cameraPath has jpeg frame /jpeg/ at timestamp /ts/ {
         set frameImage [$jpegLib jpegDecompressRGB $jpeg \
                             $decompWidth $decompHeight \
                             [expr {int($ts * 1000)}]]
-        Hold! -key [list camera $cameraPath frame] \
-            Claim camera $cameraPath has frame $frameImage at timestamp $ts \
+        Claim -init -key [list camera $cameraPath frame] \
+            camera $cameraPath has frame $frameImage at timestamp $ts \
             -destructor [list $imageLib imageFree $frameImage]
     }
 }
@@ -437,8 +437,8 @@ When /someone/ wishes $::thisNode uses camera /camera/ with /...options/ {
                                          [dict get $crop y] \
                                          [dict get $crop width] \
                                          [dict get $crop height]]
-                    Hold! -key [list camera $cropPath jpeg] \
-                        Claim camera $cropPath has jpeg frame $croppedJpeg at timestamp $timestamp \
+                    Claim -init -key [list camera $cropPath jpeg] \
+                        camera $cropPath has jpeg frame $croppedJpeg at timestamp $timestamp \
                         -destructor [list $camLib jpegFree $croppedJpeg]
                 }
             }
@@ -446,8 +446,8 @@ When /someone/ wishes $::thisNode uses camera /camera/ with /...options/ {
             # even when virtual crops are configured. Gray/RGB decompressors
             # on the source camera are gated off in crops mode to avoid
             # full-resolution decoding.
-            Hold! -key [list camera $camera jpeg] \
-                Claim camera $camera has jpeg frame $jpeg at timestamp $timestamp \
+            Claim -init -key [list camera $camera jpeg] \
+                camera $camera has jpeg frame $jpeg at timestamp $timestamp \
                 -destructor [list $camLib jpegFree $jpeg]
 
             tracy zoneEnd

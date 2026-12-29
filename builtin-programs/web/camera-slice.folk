@@ -1,7 +1,7 @@
 When the jpeg library is /jpegLib/ {
     Wish the web server handles route {/camera-slice/([^/]+)$} with handler {
         set id [string map [list %20 " "] $1]
-        Hold! -key [list camera-slice $id] Wish $id has camera slice
+        Wish -init -key [list camera-slice $id] $id has camera slice
 
         set filename "/tmp/web-camera-slice-$id.jpg"
         set found false
@@ -11,7 +11,7 @@ When the jpeg library is /jpegLib/ {
                 set found true
 
                 # HACK: there's race risk here
-                Hold! -key [list camera-slice $id] {}
+                Wish -init -key [list camera-slice $id] {}
                 break
             }
             if {$found} { break }

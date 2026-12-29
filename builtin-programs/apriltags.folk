@@ -128,8 +128,8 @@ When camera /camera/ has width /width/ height /height/ &\
     }
 
     On unmatch {
-        Hold! -key [list $this entire-frame $camera] {}
-        Hold! -key [list $this incremental $camera] {}
+        Claim -init -key [list $this entire-frame $camera] {}
+        Claim -init -key [list $this incremental $camera] {}
     }
 
     # Entire-frame tag detector:
@@ -141,8 +141,8 @@ When camera /camera/ has width /width/ height /height/ &\
             set aprilTime [time {
                 set tags [$entireFrameDetector detect $frame]
             }]
-            Hold! -key [list $this entire-frame $camera] \
-                Claim [list $this entire-frame] detects tags $tags on camera $camera \
+            Claim -init -key [list $this entire-frame $camera] \
+                [list $this entire-frame] detects tags $tags on camera $camera \
                 at timestamp $frameTs in time $aprilTime
         } finally {
             tracy zoneEnd
@@ -210,8 +210,8 @@ When camera /camera/ has width /width/ height /height/ &\
             }]]
         }
 
-        Hold! -key [list $this incremental $camera] \
-            Claim [list $this incremental] detects tags $tags on camera $camera \
+        Claim -init -key [list $this incremental $camera] \
+            [list $this incremental] detects tags $tags on camera $camera \
             at timestamp $frameTs in time $aprilTime
 
         } finally {

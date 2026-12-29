@@ -205,7 +205,7 @@ fn nextId {} {
     }
 
     # HACK: using old path for backward compatibility.
-    Hold! -save -on builtin-programs/print.folk -key next-id \
+    Say -init -save -on builtin-programs/print.folk -key next-id \
         the next program id is $id
 
     set id

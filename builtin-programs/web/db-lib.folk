@@ -23,16 +23,16 @@ Claim the db library is [apply {{} {
         #include <pthread.h>
     }
     set dbCFd [open "db.c" r]; set dbC [read $dbCFd]; close $dbCFd
-    $cc code [lindex [regexp -inline {typedef struct Destructor \{.*\} Destructor;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct DestructorSet \{.*\} DestructorSet;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct Statement \{.*\} Statement;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct Match \{.*\} Match;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct Hold \{.*\} Hold;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct StatementRefList \{.*\} StatementRefList;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct AtomicallyVersionList \{.*\} AtomicallyVersionList;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct AtomicallyVersion \{.*\} AtomicallyVersion;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct Atomically \{.*\} Atomically;} $dbC] 0]
-    $cc code [lindex [regexp -inline {typedef struct Db \{.*\} Db;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct Destructor \{[^\}]*\} Destructor;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct DestructorSet \{[^\}]*\} DestructorSet;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct StatementDetails \{[^\}]*\} StatementDetails;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct Statement \{[^\}]*\} Statement;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct Match \{[^\}]*\} Match;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct AtomicallyVersion \{[^\}]*\} AtomicallyVersion;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct AtomicallyVersionList \{[^\}]*\} AtomicallyVersionList;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct Atomically \{[^\}]*\} Atomically;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct VersionMap \{[^\}]*\} VersionMap;} $dbC] 0]
+    $cc code [lindex [regexp -inline {typedef struct Db \{[^\}]*\} Db;} $dbC] 0]
     $cc argtype StatementRef {
         StatementRef $argname;
         __ENSURE(parseStatementRef($obj, &$argname));
@@ -152,39 +152,6 @@ Claim the db library is [apply {{} {
       return count;
     }
 
-    $cc proc holds {Db* db} Jim_Obj* {
-        Jim_Obj* retObj = Jim_NewListObj(interp, NULL, 0);
-
-        mutexLock(&db->holdsMutex);
-        for (int i = 0; i < shlen(db->holds); i++) {
-            Hold* hold = &db->holds[i];
-
-            Statement* stmt = statementAcquire(db, hold->statement);
-            if (stmt == NULL) {
-                fprintf(stderr, "db-lib: holds: WARNING: held statement on (%s) is invalid! (s%d:%d)\n",
-                        hold->key, hold->statement.idx, hold->statement.gen);
-                continue;
-            }
-
-            char* clauseStr = clauseToString(statementClause(stmt));
-            Jim_Obj* holdObjv[] = {
-                Jim_NewStringObj(interp, hold->key, -1),
-                Jim_NewIntObj(interp, hold->version),
-                Jim_ObjPrintf("s%d:%d", hold->statement.idx, hold->statement.gen),
-                Jim_NewStringObj(interp, clauseStr, -1)
-            };
-            statementRelease(db, stmt);
-            free(clauseStr);
-
-            Jim_Obj* holdObj = Jim_NewListObj(interp, holdObjv,
-                                              sizeof(holdObjv)/sizeof(holdObjv[0]));
-            Jim_ListAppendElement(interp, retObj, holdObj);
-        }
-        mutexUnlock(&db->holdsMutex);
-
-        return retObj;
-    }
-
     $cc proc atomicallys {Db* db} Jim_Obj* {
         Jim_Obj* retObj = Jim_NewListObj(interp, NULL, 0);
 
@@ -194,15 +161,15 @@ Claim the db library is [apply {{} {
             if (atomically->key == NULL) { continue; }
 
             // Count versions in allVersions list
+            pthread_mutex_lock(&atomically->mutex);
             int versionCount = 0;
             AtomicallyVersionList* vl = atomically->allVersions;
             while (vl != NULL) {
                 versionCount++;
                 vl = vl->next;
             }
-
-            // Get latest converged version info
             int latestConvergedNumber = atomically->latestConvergedNumber;
+            pthread_mutex_unlock(&atomically->mutex);
 
             Jim_Obj* atomicallyObjv[] = {
                 Jim_NewStringObj(interp, atomically->key, -1),

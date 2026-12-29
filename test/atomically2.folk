@@ -1,18 +1,20 @@
-Exit! 0 ;# FIXME: disabling for now
-
-When -atomically the version is /v/ {
-    Claim the atomic version is $v
+When the atomic version is /v/ {
     if {$v == 2} {
         # Keep v2 unconverged to make sure v1 still presents in that
         # case.
         sleep 1
     }
+    Claim the derived version is $v
 }
 
-Hold! Claim the version is 1
-When -nonatomically the atomic version is 1 {
-    Hold! Claim the version is 2
-    Claim blooper
+When the version is /v/ {
+    Claim -init -key ver the atomic version is $v
+}
+
+Claim -init -key src-ver the version is 1
+When -converged the atomic version is 1 {
+    Claim -init -key src-ver the version is 2
+    Claim -nonatomically blooper
     sleep 0.5
 
     # At this point, `the atomic version is 2` should be present but
@@ -21,17 +23,18 @@ When -nonatomically the atomic version is 1 {
     # returned by the query, being part of the last converged
     # version.
 
-
     set atomicResults [QuerySimple! true /someone/ claims the atomic version is /v/]
     assert {[llength $atomicResults] == 1}
     assert {[dict get [lindex $atomicResults 0] v] == 1}
 }
-When -nonatomically the atomic version is 2 {
-    sleep 2
-
+When -converged the atomic version is 2 {
     set atomicResults [QuerySimple! true /someone/ claims the atomic version is /v/]
     assert {[llength $atomicResults] == 1}
     assert {[dict get [lindex $atomicResults 0] v] == 2}
+
+    set derivedResults [Query! -atomically the derived version is /v/]
+    assert {[llength $derivedResults] == 1}
+    assert {[dict get [lindex $derivedResults 0] v] == 2}
 
     Exit! 0
 }

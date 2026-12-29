@@ -1,0 +1,150 @@
+# Comprehensive test covering:
+# 1. Multi-key joins + innermost key default vs explicit -key on Claim -next
+# 2. When -nonatomically does not block convergence
+# 3. Lookahead gate (MaxLookahead = 2)
+# 4. Same-clause When -converged ticker loop (ReapVersion before onConverged)
+# 5. Claim -init with -keep cleans up when parent unmatches
+
+# --- 1. Multi-key join + innermost key default vs explicit -key ---
+When outer_cfg is /c/ & inner_cam is /f/ {
+    Claim joined $c $f
+}
+
+# Inside this join, inner_cam is innermost and outer_cfg is outer.
+When -converged outer_cfg is c0 & inner_cam is f0 {
+    # Default key selects innermost (cam) -> steps cam to 1 (f1)
+    Claim -next inner_cam is f1
+    # Explicit -key selects outer (cfg) -> steps cfg to 1 (c1)
+    Claim -next -key cfg outer_cfg is c1
+}
+
+Claim -init -key cfg outer_cfg is c0
+Claim -init -key cam inner_cam is f0
+
+# --- 2. When -nonatomically does NOT block convergence ---
+When -nonatomically joined c0 f0 {
+    sleep 2.0
+    Claim slow_log_done
+}
+
+# Wait for joined c1 f1 to converge; must happen MUCH faster than 2.0s!
+set t0 [clock milliseconds]
+set joinedOk false
+while {[expr {[clock milliseconds] - $t0}] < 1500} {
+    set res [Query! -atomically joined /c/ /f/]
+    if {[llength $res] == 1 &&
+        [dict get [lindex $res 0] c] eq "c1" &&
+        [dict get [lindex $res 0] f] eq "f1"} {
+        set joinedOk true
+        break
+    }
+    sleep 0.01
+}
+assert {$joinedOk}
+# Ensure it didn't wait for the 2s non-atomic sleep
+assert {[expr {[clock milliseconds] - $t0}] < 1200}
+
+# --- 3. Lookahead gate (MaxLookahead = 2) ---
+Say -init -key la3_started la3_started is 0
+
+When la_val is /v/ {
+    if {$v == 0} {
+        sleep 0.35
+    } elseif {$v == 3} {
+        Say -init -key la3_started la3_started is [clock milliseconds]
+    }
+    Claim la_done $v
+}
+
+set laT0 [clock milliseconds]
+Claim -init -key la la_val is 0
+Claim -init -key la la_val is 1
+Claim -init -key la la_val is 2
+Claim -init -key la la_val is 3
+
+# At 150ms, v0 is still sleeping (350ms), so latestConverged == -1.
+# Lookahead = 2 allows v0 and v1 only; v3 MUST NOT have started yet!
+sleep 0.15
+assert {[dict get [QueryOne! la3_started is /t/] t] == 0}
+
+# Wait for v3 to converge (all 0..3 converge after v0 finishes at 350ms)
+set laOk false
+set deadline [expr {[clock milliseconds] + 3000}]
+while {[clock milliseconds] < $deadline} {
+    if {[__atomicallyLatestConverged la] == 3} {
+        set res [Query! -atomically la_done /v/]
+        if {[llength $res] == 1 && [dict get [lindex $res 0] v] == 3} {
+            set laOk true
+            break
+        }
+    }
+    sleep 0.01
+}
+assert {$laOk}
+set la3Start [dict get [QueryOne! la3_started is /t/] t]
+assert {$la3Start - $laT0 >= 300}
+
+# --- 4. Same-clause When -converged ticker loop ---
+Say -init -key tick_count tick_count is 0
+When -converged tick_pulse {
+    set n [dict get [QueryOne! tick_count is /n/] n]
+    incr n
+    Say -init -key tick_count tick_count is $n
+    if {$n < 5} {
+        Claim -next tick_pulse
+    }
+}
+Claim -init -key ticker tick_pulse
+
+set tickOk false
+set deadline [expr {[clock milliseconds] + 3000}]
+while {[clock milliseconds] < $deadline} {
+    if {[dict get [QueryOne! tick_count is /n/] n] == 5} {
+        set tickOk true
+        break
+    }
+    sleep 0.01
+}
+assert {$tickOk}
+
+# --- 5. Claim -init with -keep cleans up after parent unmatches ---
+When ephem_src is /x/ {
+    Claim -init -key ephem -keep 120ms ephem_out is $x
+}
+Assert! ephem_src is hello
+set ephemOk false
+set deadline [expr {[clock milliseconds] + 1000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! -atomically ephem_out is hello]] == 1} {
+        set ephemOk true
+        break
+    }
+    sleep 0.01
+}
+assert {$ephemOk}
+
+Retract! ephem_src is hello
+sleep 0.03
+# Still kept alive during the 120ms keep window
+assert {[llength [Query! -atomically ephem_out is hello]] == 1}
+sleep 0.25
+# Expired after keep window
+assert {[llength [Query! -atomically ephem_out is hello]] == 0}
+
+# --- 6. Claim -init inside Subscribe: ---
+Subscribe: ping sub /val/ {
+    Claim -init -key sub-state sub got $val
+}
+Notify: ping sub 42
+set subOk false
+set deadline [expr {[clock milliseconds] + 1000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! -atomically sub got 42]] == 1} {
+        set subOk true
+        break
+    }
+    sleep 0.01
+}
+assert {$subOk}
+
+Exit! 0

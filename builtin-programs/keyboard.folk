@@ -83,8 +83,8 @@ When /keyboard/ is a keyboard device {
     set keyboardFileno [$grabber getFileno $keyboardChannel]
     # $grabber setGrabDevice $keyboardFileno 1
 
-    Hold! -key [list local-keymaps $keyboard] \
-        Claim $keyboard has keymaps [dict create]
+    Claim -init -key [list local-keymaps $keyboard] \
+        $keyboard has keymaps [dict create]
 
     When /page/ is a keyboard with path $keyboard locale /locale/ {
         set localKeymaps [QueryOne! $keyboard has keymaps /./ -default {}]
@@ -97,16 +97,16 @@ When /keyboard/ is a keyboard device {
         }
         set map [keymap load $locale]
         dict set localKeymaps $locale $map
-        Hold! -key [list local-keymaps $keyboard] \
-            Claim $keyboard has keymaps $localKeymaps
+        Claim -init -key [list local-keymaps $keyboard] \
+            $keyboard has keymaps $localKeymaps
 
         # TODO: do this removal (it's slow and happens even when we
         # blink out, causing cascading slowness, so skipping for now)
 
         # On unmatch {
         #     dict unset localKeymaps $map
-        #     Hold! [list local-keymaps $keyboard] \
-        #         Claim $keyboard has keymaps $localKeymaps
+        #     Claim -init -key [list local-keymaps $keyboard] \
+        #         $keyboard has keymaps $localKeymaps
 
         #     # keymap destroy $map
         #     $grabber setGrabDevice $keyboardFileno [dict size $localKeymaps]

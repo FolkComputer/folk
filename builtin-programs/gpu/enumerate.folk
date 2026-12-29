@@ -131,7 +131,7 @@ When the GPU library is /gpuLib/ {
         foreach res [Query! $::thisNode has display /name/ with /...any/] {
             set name [dict get $res name]
             if {$name ne "glfw"} {
-                Hold! -on $this -key [list display $name] {}
+                Claim -init -on $this -key [list display $name] {}
             }
         }
     }
@@ -152,13 +152,13 @@ When the GPU library is /gpuLib/ {
         dict for {name info} $nextDisplays {
             if {![dict exists $publishedDisplays $name] ||
                 [dict get $publishedDisplays $name] ne $info} {
-                Hold! -on $this -key [list display $name] \
-                    Claim $::thisNode has display $name with info $info
+                Claim -init -on $this -key [list display $name] \
+                    $::thisNode has display $name with info $info
             }
         }
         dict for {name _} $publishedDisplays {
             if {![dict exists $nextDisplays $name]} {
-                Hold! -on $this -key [list display $name] {}
+                Claim -init -on $this -key [list display $name] {}
             }
         }
         return $nextDisplays

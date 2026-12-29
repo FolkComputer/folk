@@ -23,6 +23,8 @@
 
 #include "vendor/stb_ds.h"
 
+#define ATOMICALLY_MAX_LOOKAHEAD 2
+
 typedef struct ListOfEdgeTo {
     size_t capacityEdges;
     size_t nEdges; // This is an upper bound.
@@ -46,7 +48,7 @@ typedef struct GenRc {
     bool alive: 1;
 } GenRc;
 
-bool genRcAcquire(_Atomic GenRc* genRcPtr, int32_t gen) {
+static bool genRcAcquire(_Atomic GenRc* genRcPtr, int32_t gen) {
     GenRc oldGenRc;
     GenRc newGenRc;
     do {
@@ -62,7 +64,7 @@ bool genRcAcquire(_Atomic GenRc* genRcPtr, int32_t gen) {
 
     return true;
 }
-bool genRcRelease(_Atomic GenRc* genRcPtr) {
+static bool genRcRelease(_Atomic GenRc* genRcPtr) {
     GenRc oldGenRc;
     GenRc newGenRc;
     bool callerIsLastReleaser = false;
@@ -79,7 +81,7 @@ bool genRcRelease(_Atomic GenRc* genRcPtr) {
     } while (!atomic_compare_exchange_weak(genRcPtr, &oldGenRc, newGenRc));
     return callerIsLastReleaser;
 }
-void genRcMarkAsDead(_Atomic GenRc* genRcPtr) {
+static void genRcMarkAsDead(_Atomic GenRc* genRcPtr) {
     // ASSUMES that rc > 0 (because the caller must have acquired the
     // rc before calling us), which means gen cannot change. We do the
     // loop here in case the rc changes.
@@ -90,8 +92,6 @@ void genRcMarkAsDead(_Atomic GenRc* genRcPtr) {
         newGenRc = oldGenRc;
 
         newGenRc.alive = false;
-
-        // TODO: Check that gen hasn't changed and that rc > 0.
     } while (!atomic_compare_exchange_weak(genRcPtr, &oldGenRc, newGenRc));
 }
 
@@ -136,7 +136,7 @@ typedef struct DestructorSet {
     pthread_mutex_t destructorsMutex;
 } DestructorSet;
 
-void destructorSetInit(DestructorSet* set) {
+static void destructorSetInit(DestructorSet* set) {
     set->destructors = malloc(8 * sizeof(Destructor*));
     set->destructorsCapacity = 8;
     set->destructorsCount = 0;
@@ -157,13 +157,6 @@ static void destructorSetAddImpl(DestructorSet* set, Destructor* d) {
         return;
     }
 
-    // (This is O(n) every time you add a destructor, but the total
-    // number of destructors in play should be small most of the time
-    // -- 3-4ish distinct destructors per inheritance subgraph -- so
-    // this scan is not so expensive, it's simple, and much cheaper
-    // than letting duplicates build up over time and over the
-    // subgraph, where they can balloon to millions and cause leaks
-    // and crashes.)
     for (int i = 0; i < set->destructorsCount; i++) {
         if (set->destructors[i] == d) { return; }
     }
@@ -176,17 +169,17 @@ static void destructorSetAddImpl(DestructorSet* set, Destructor* d) {
     destructorRetain(d);
     set->destructors[set->destructorsCount++] = d;
 }
-void destructorSetAdd(DestructorSet* set, Destructor* d) {
+static void destructorSetAdd(DestructorSet* set, Destructor* d) {
     destructorSetAddImpl(set, d);
 }
 
-void destructorSetInherit(DestructorSet* to, DestructorSet* from) {
+static void destructorSetInherit(DestructorSet* to, DestructorSet* from) {
     for (int i = 0; i < from->destructorsCount; i++) {
         destructorSetAddImpl(to, from->destructors[i]);
     }
 }
 
-void destructorSetReleaseAll(DestructorSet* set) {
+static void destructorSetReleaseAll(DestructorSet* set) {
     for (int i = 0; i < set->destructorsCount; i++) {
         if (set->destructors[i] != NULL) {
             destructorRelease(set->destructors[i]);
@@ -197,19 +190,13 @@ void destructorSetReleaseAll(DestructorSet* set) {
     set->destructors = NULL;
 }
 
+// Each supporting Claim/Wish/Say/Assert/Hold or pinned propagation for a
+// Statement has a StatementDetails entry. Guarded by Statement.detailsMutex.
 typedef struct StatementDetails {
     MatchRef parentMatch;
-    struct VersionMap* versionMap;
-    // If the statement loses its last parent, we wait keepMs
-    // milliseconds before removing its child matches. Immutable after
-    // statement creation.
+    struct VersionMap* versionMap; // Owned ref (NULL = unversioned/empty).
     long keepMs;
-    // Note that statement destructors are not mutable after statement
-    // creation, so they can be safely looked up and inherited, unlike
-    // match destructors.
     DestructorSet destructorSet;
-    pthread_mutex_t destructorSetMutex;
-    // Used for debugging (and stack traces for When bodies).
     char sourceFileName[100];
     int sourceLineNumber;
 } StatementDetails;
@@ -228,12 +215,15 @@ typedef struct Statement {
     // rc > 0.
     Clause* _Atomic clause;
 
+    // Cached from initial creation for lock-free debugging/stack traces.
+    char sourceFileName[100];
+    int sourceLineNumber;
+
     // Mutable statement properties:
     // -----
 
-    // How many living Matches (or Holds or Asserts) are supporting
-    // this statement? A kept statement may have parentCount == 0 while
-    // keepRemovalPending is true.
+    // Mirrors detailsLen (how many living supports this statement has).
+    // A kept statement may have parentCount == 0 while keepRemovalPending is true.
     _Atomic int parentCount;
 
     // How many RUN_WHEN work items triggered by this statement are
@@ -245,6 +235,7 @@ typedef struct Statement {
     // supporting this clause.
     StatementDetails* details;
     int detailsLen;
+    int detailsCap;
     pthread_mutex_t detailsMutex;
 
     // These fields form one lifecycle state and must only be read or
@@ -253,14 +244,16 @@ typedef struct Statement {
     bool keepRemovalPending;
     uint64_t keepGeneration;
     bool removing;
+    // Retained VersionMap of the last kept detail while keepRemovalPending is
+    // true (guarded by detailsMutex). Allows atomic queries to keep seeing a
+    // kept statement during its grace window and lets ReapVersion reap it
+    // immediately if a newer version converges first.
+    struct VersionMap* keepVersionMap;
     pthread_mutex_t lifecycleMutex;
 
-    // ListOfEdgeTo MatchRef. Used for removal.
+    // ListOfEdgeTo MatchRef. Used for removal and live-match lookup.
     ListOfEdgeTo* childMatches;
     pthread_mutex_t childMatchesMutex;
-
-    // TODO: Cache of Jim-local clause objects?
-
 } Statement;
 
 // Match datatype:
@@ -271,19 +264,17 @@ typedef struct Match {
     // Immutable match properties:
     // -----
     int workerThreadIndex;
+    WhenKind whenKind;
 
     StatementRef parents[2];
     int nParents;
 
+    // VersionMap used for present-step body claims (NULL for WHEN_NONATOMIC
+    // or unversioned). Retained for lifetime of Match.
+    struct VersionMap* bodyVmap;
+
     // Mutable match properties:
     // -----
-
-    // Only roots have a pin. Reaping clears it without changing their
-    // immutable inherited version set.
-    AtomicallyVersion* _Atomic pinnedAtomicallyVersion;
-    // Set to true if ANY parent statement was removed but we kept the
-    // Match alive.
-    _Atomic bool parentWasRemoved;
 
     // isCompleted is set to true once the Tcl evaluation that builds
     // the match is completed. As long as isCompleted is false,
@@ -294,11 +285,38 @@ typedef struct Match {
     DestructorSet destructorSet;
     pthread_mutex_t destructorSetMutex;
 
+    // All fields below are guarded by childStatementsMutex:
     // ListOfEdgeTo StatementRef. Used for removal.
     // NULL means the slot is fully destroyed and ready for reuse (matchNew
     // checks this). CHILD_STATEMENTS_REMOVING means matchRemoveSelf has
     // claimed removal but matchDestroy hasn't finished yet.
     ListOfEdgeTo* _Atomic childStatements;
+    // Subset of childStatements emitted atomically (not -nonatomically),
+    // which receive propagated VersionMaps when this Match is pinned.
+    ListOfEdgeTo* atomicChildStatements;
+
+    // Active VersionMaps currently pinning this Match (each is a retained ref,
+    // NULL represents the empty/unversioned VersionMap).
+    struct VersionMap** vmaps;
+    int vmapsLen;
+    int vmapsCap;
+
+    // Pins queued while !isCompleted. Each holds 1 inflightCount on itself
+    // until drained in dbFinishMatch (or abandoned in matchRemoveSelf).
+    struct VersionMap** pendingPins;
+    int pendingPinsLen;
+    int pendingPinsCap;
+
+    // Inflight VersionMap owned by this Match's body execution (discharged in
+    // dbFinishMatch).
+    struct VersionMap* inflightVmap;
+
+    // Versions stepped by Claim -next during this Match's body. Each entry
+    // holds 1 inflightCount and 1 rc until dbFinishMatch.
+    AtomicallyVersion** heldNextVersions;
+    int heldNextCount;
+    int heldNextCap;
+
     pthread_mutex_t childStatementsMutex;
 } Match;
 
@@ -309,27 +327,28 @@ typedef struct Match {
 
 // Database datatypes:
 
-typedef struct Hold {
-    // If key == NULL, then this Hold is an empty slot that can be
-    // used for a new hold key.
-    const char* key; // Owned by the DB.
-    double version;
-
-    StatementRef statement;
-} Hold;
-
 typedef struct AtomicallyVersion {
     int version;
 
-
-    // Used to find older version to reap.
+    // Used to find older version to reap and check latestConvergedNumber.
     struct Atomically* atomically;
 
     // When this is >0, there are still operations in flight within
     // this AtomicallyVersion arena. When this is 0, this
-    // AtomicallyVersion is 'fully converged'. This should never be
-    // negative.
+    // AtomicallyVersion is 'fully converged' once prior versions have
+    // converged and it has claims. Never negative.
     int _Atomic inflightCount;
+
+    // Protected by atomically->mutex:
+    bool isInit;
+    bool isNext;
+    bool hasConverged;
+    bool reaped;
+
+    // Statements and Matches that reference this version. Protected by
+    // atomically->mutex until `reaped` becomes true.
+    ListOfEdgeTo* statements;
+    ListOfEdgeTo* matches;
 
     int _Atomic rc;
 } AtomicallyVersion;
@@ -344,24 +363,13 @@ typedef struct Atomically {
     // be used for a new key.
     const char* _Atomic key; // Owned by the DB.
 
+    pthread_mutex_t mutex;
+
     int _Atomic nextVersion;
-
-    // This is used by a newly converged version to reap older
-    // versions.
-    AtomicallyVersionList* _Atomic allVersions;
-
     int _Atomic latestConvergedNumber;
 
-    // An interval of nanoseconds (100,000,000 = 100ms).
-    int64_t timeout;
-    // Timeout: Given a converged AtomicallyVersion, when:
-    // - it has `parentRemovedTime > 0`, meaning that a parent
-    //   actually has been removed, and
-    // - `<now> - parentRemovedTime` is greater than `timeout`, and
-    //   `timeout > 0`, meaning that it has a timeout & that timeout
-    //   has elapsed,
-    // that AtomicallyVersion is liable to be reaped, even if it is
-    // the latest converged version.
+    // Protected by mutex:
+    AtomicallyVersionList* allVersions;
 } Atomically;
 
 static void atomicallyVersionRetain(AtomicallyVersion* v) {
@@ -372,41 +380,20 @@ static void atomicallyVersionRelease(AtomicallyVersion* v) {
     int prev = atomic_fetch_sub(&v->rc, 1);
     assert(prev > 0);
     if (prev == 1) {
+        free(v->statements);
+        free(v->matches);
         free(v);
     }
 }
 
-// This represents the current atomic versions for each key involved. For
-// example, if I made a claim in two atomic contexts:
-// When -atomicallyWithKey gameState {
-//   When -atomicallyWithKey ball {
-//     Claim the ball position is 0.5
-//   }
-// }
-// The Claim would get a version map of
-// { "gameState": 0, "ball": 0 }
+// This represents the current atomic versions for each key involved.
+// Entries are distinct by Atomically* and ordered from outermost to innermost
+// (entries[nEntries - 1] is the innermost key).
 typedef struct VersionMap {
     int _Atomic refcount;
     int nEntries;
     AtomicallyVersion* entries[];
 } VersionMap;
-
-VersionMap* versionMapRef(VersionMap* map) {
-    atomic_fetch_add_explicit(&(map->refcount), memory_order_relaxed, 1);
-    return map;
-}
-
-void versionMapDropRef(VersionMap* map) {
-    int prev = atomic_fetch_sub_explicit(&(map->refcount), memory_order_release, 1);
-    assert(prev > 0);
-    if (prev == 1) {
-        atomic_load_explicit(&(map->refcount), memory_order_acquire);
-        for (int i = 0; i < map->nEntries; i++) {
-            atomicallyVersionRelease(map->entries[i]);
-        }
-        free(map);
-    }
-}
 
 typedef struct Db {
     // Memory pool used to allocate statements.
@@ -421,27 +408,35 @@ typedef struct Db {
     const Trie* _Atomic clauseToStatementRef;
 
     DbOnInsertFn onInsert;
+    DbOnConvergedFn onConverged;
+    DbOnLookaheadWakeFn onLookaheadWake;
 
-    // One for each Hold key, which always stores the highest-version
-    // held statement for that key. We keep this map so that we can
-    // overwrite out-of-date Holds for a key as soon as a newer one
-    // comes in, without having to actually emit and react to the
-    // statement.
-    Hold* holds; // stb_ds string hash map (keyed by Hold.key)
-    Mutex holdsMutex;
-
-    // One for each `atomically` key.
-    Atomically atomicallys[256];
-    // This Mutex guards the list but not the individual Atomically
-    // structs.
+    // One for each `atomically` sequence key.
+    Atomically atomicallys[1024];
+    // Guards the array slots (not individual Atomically structs).
     Mutex atomicallysMutex;
 } Db;
+
+////////////////////////////////////////////////////////////
+// Forward declarations:
+////////////////////////////////////////////////////////////
+
+static void dbTryConverge(Db* db, Atomically* atomically);
+static void dbReapVersion(Db* db, AtomicallyVersion* oldVer);
+static void dbAtomicallyVersionInflightIncr(AtomicallyVersion* v);
+static void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* v);
+static bool dbRegisterStatementForVersionMap(Db* db, StatementRef ref, VersionMap* vmap);
+static bool dbRegisterMatchForVersionMap(Db* db, MatchRef ref, VersionMap* vmap);
+static void matchPropagatePin(Db* db, Match* match, VersionMap* pinVmap,
+                              StatementRef* childRefs, int nChildRefs);
+static void statementRemoveDetailsForParent(Db* db, Statement* stmt, MatchRef parentMatch);
+static void statementRemoveDetailsForVersion(Db* db, Statement* stmt, AtomicallyVersion* oldVer);
 
 ////////////////////////////////////////////////////////////
 // EdgeTo and ListOfEdgeTo:
 ////////////////////////////////////////////////////////////
 
-ListOfEdgeTo* listOfEdgeToNew(size_t capacityEdges) {
+static ListOfEdgeTo* listOfEdgeToNew(size_t capacityEdges) {
     ListOfEdgeTo* ret = calloc(SIZEOF_LIST_OF_EDGE_TO(capacityEdges), 1);
     ret->capacityEdges = capacityEdges;
     ret->nEdges = 0;
@@ -449,28 +444,27 @@ ListOfEdgeTo* listOfEdgeToNew(size_t capacityEdges) {
 }
 static void listOfEdgeToDefragment(ListEdgeCheckerFn checker, void* checkerArg,
                                    ListOfEdgeTo** listPtr);
-// Takes a double pointer to list because it may move the list to grow
-// it (requiring replacement of the original pointer). checker is used
-// to discard any edges that have been invalidated if we defragment
-// (to prevent unlimited growth of the edge list).
-void listOfEdgeToAdd(ListEdgeCheckerFn checker, void* checkerArg,
-                     ListOfEdgeTo** listPtr, uint64_t to) {
+static void listOfEdgeToAdd(ListEdgeCheckerFn checker, void* checkerArg,
+                            ListOfEdgeTo** listPtr, uint64_t to) {
     if ((*listPtr)->nEdges == (*listPtr)->capacityEdges) {
-        // We've run out of edge slots at the end of the
-        // list. Try defragmenting the list.
-        listOfEdgeToDefragment(checker, checkerArg, listPtr);
+        if (checker != NULL) {
+            listOfEdgeToDefragment(checker, checkerArg, listPtr);
+        }
         if ((*listPtr)->nEdges == (*listPtr)->capacityEdges) {
-            // Still no slots? Grow the statement to
-            // accommodate.
             (*listPtr)->capacityEdges = (*listPtr)->capacityEdges * 2;
             *listPtr = realloc(*listPtr, SIZEOF_LIST_OF_EDGE_TO((*listPtr)->capacityEdges));
         }
     }
 
     assert((*listPtr)->nEdges < (*listPtr)->capacityEdges);
-    // There's a free slot at the end of the edgelist in
-    // the statement. Use it.
     (*listPtr)->edges[(*listPtr)->nEdges++] = to;
+}
+static bool listOfEdgeToContains(const ListOfEdgeTo* list, uint64_t to) {
+    if (list == NULL) { return false; }
+    for (size_t i = 0; i < list->nEdges; i++) {
+        if (list->edges[i] == to) { return true; }
+    }
+    return false;
 }
 static size_t listOfEdgeToRemove(ListOfEdgeTo* list, uint64_t to) {
     size_t remaining = 0;
@@ -484,21 +478,12 @@ static size_t listOfEdgeToRemove(ListOfEdgeTo* list, uint64_t to) {
     return removed;
 }
 
-// Given listPtr, moves all non-EMPTY edges to the front, then updates
-// nEdges accordingly. Discards any edges for which checker(edge) is
-// false.
-//
-// Defragmentation is necessary to prevent continual growth of
-// the statement edgelist if you keep adding and removing
-// edges on the same statement.
 static void listOfEdgeToDefragment(ListEdgeCheckerFn checker, void* checkerArg,
                                    ListOfEdgeTo** listPtr) {
-    // Copy all non-EMPTY edges into a new edgelist.
     ListOfEdgeTo* list = calloc(SIZEOF_LIST_OF_EDGE_TO((*listPtr)->capacityEdges), 1);
     size_t nEdges = 0;
     for (size_t i = 0; i < (*listPtr)->nEdges; i++) {
         uint64_t edge = (*listPtr)->edges[i];
-        // Also validate edge (is it a valid match / statement?)
         if (edge != 0 && checker(checkerArg, edge)) {
             list->edges[nEdges++] = edge;
         }
@@ -508,6 +493,282 @@ static void listOfEdgeToDefragment(ListEdgeCheckerFn checker, void* checkerArg,
 
     free(*listPtr);
     *listPtr = list;
+}
+
+////////////////////////////////////////////////////////////
+// VersionMap:
+////////////////////////////////////////////////////////////
+
+static VersionMap* versionMapNew(int nEntries, AtomicallyVersion* const* entries) {
+    if (nEntries == 0) { return NULL; }
+    VersionMap* map = malloc(sizeof(VersionMap) + sizeof(AtomicallyVersion*) * nEntries);
+    atomic_init(&map->refcount, 1);
+    map->nEntries = nEntries;
+    for (int i = 0; i < nEntries; i++) {
+        map->entries[i] = entries[i];
+        atomicallyVersionRetain(entries[i]);
+    }
+    return map;
+}
+
+VersionMap* versionMapSingleton(AtomicallyVersion* v) {
+    if (v == NULL) { return NULL; }
+    return versionMapNew(1, &v);
+}
+
+VersionMap* versionMapRef(VersionMap* map) {
+    if (map == NULL) { return NULL; }
+    int prev = atomic_fetch_add_explicit(&map->refcount, 1, memory_order_relaxed);
+    assert(prev > 0);
+    return map;
+}
+
+void versionMapDropRef(VersionMap* map) {
+    if (map == NULL) { return; }
+    int prev = atomic_fetch_sub_explicit(&map->refcount, 1, memory_order_release);
+    assert(prev > 0);
+    if (prev == 1) {
+        atomic_thread_fence(memory_order_acquire);
+        for (int i = 0; i < map->nEntries; i++) {
+            atomicallyVersionRelease(map->entries[i]);
+        }
+        free(map);
+    }
+}
+
+bool versionMapEqual(const VersionMap* a, const VersionMap* b) {
+    if (a == b) { return true; }
+    int nA = a == NULL ? 0 : a->nEntries;
+    int nB = b == NULL ? 0 : b->nEntries;
+    if (nA != nB) { return false; }
+    for (int i = 0; i < nA; i++) {
+        bool found = false;
+        for (int j = 0; j < nB; j++) {
+            if (a->entries[i] == b->entries[j]) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) { return false; }
+    }
+    return true;
+}
+
+bool versionMapCompatible(const VersionMap* a, const VersionMap* b) {
+    if (a == NULL || b == NULL) { return true; }
+    for (int i = 0; i < a->nEntries; i++) {
+        for (int j = 0; j < b->nEntries; j++) {
+            if (a->entries[i]->atomically == b->entries[j]->atomically &&
+                a->entries[i] != b->entries[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+VersionMap* versionMapMerge(const VersionMap* a, const VersionMap* b) {
+    if (a == NULL && b == NULL) { return NULL; }
+    if (a == NULL) { return versionMapRef((VersionMap*)b); }
+    if (b == NULL) { return versionMapRef((VersionMap*)a); }
+
+    int maxEntries = a->nEntries + b->nEntries;
+    AtomicallyVersion* merged[maxEntries];
+    int n = 0;
+    for (int i = 0; i < a->nEntries; i++) {
+        merged[n++] = a->entries[i];
+    }
+    for (int j = 0; j < b->nEntries; j++) {
+        bool exists = false;
+        for (int i = 0; i < a->nEntries; i++) {
+            if (a->entries[i]->atomically == b->entries[j]->atomically) {
+                assert(a->entries[i] == b->entries[j]);
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            merged[n++] = b->entries[j];
+        }
+    }
+    return versionMapNew(n, merged);
+}
+
+bool versionMapIsCurrent(const VersionMap* map) {
+    if (map == NULL) { return true; }
+    for (int i = 0; i < map->nEntries; i++) {
+        AtomicallyVersion* v = map->entries[i];
+        if (v->version != atomic_load(&v->atomically->latestConvergedNumber)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool versionMapNotSuperseded(const VersionMap* map) {
+    if (map == NULL) { return true; }
+    for (int i = 0; i < map->nEntries; i++) {
+        AtomicallyVersion* v = map->entries[i];
+        if (v->version < atomic_load(&v->atomically->latestConvergedNumber)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool versionMapWithinLookahead(const VersionMap* map) {
+    if (map == NULL) { return true; }
+    for (int i = 0; i < map->nEntries; i++) {
+        AtomicallyVersion* v = map->entries[i];
+        if (v->version > atomic_load(&v->atomically->latestConvergedNumber) + ATOMICALLY_MAX_LOOKAHEAD) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool versionMapContains(const VersionMap* map, const AtomicallyVersion* v) {
+    if (map == NULL || v == NULL) { return false; }
+    for (int i = 0; i < map->nEntries; i++) {
+        if (map->entries[i] == v) { return true; }
+    }
+    return false;
+}
+static bool versionMapContainsVersion(const VersionMap* map, const AtomicallyVersion* v) {
+    return versionMapContains(map, v);
+}
+
+AtomicallyVersion* versionMapInnermost(const VersionMap* map) {
+    if (map == NULL || map->nEntries == 0) { return NULL; }
+    return map->entries[map->nEntries - 1];
+}
+
+AtomicallyVersion* versionMapFindAtomically(const VersionMap* map, const Atomically* a) {
+    if (map == NULL || a == NULL) { return NULL; }
+    for (int i = 0; i < map->nEntries; i++) {
+        if (map->entries[i]->atomically == a) {
+            return map->entries[i];
+        }
+    }
+    return NULL;
+}
+
+void versionMapInflightIncr(VersionMap* map) {
+    if (map == NULL) { return; }
+    for (int i = 0; i < map->nEntries; i++) {
+        dbAtomicallyVersionInflightIncr(map->entries[i]);
+    }
+}
+
+void versionMapInflightDecr(Db* db, VersionMap* map) {
+    if (map == NULL) { return; }
+    for (int i = 0; i < map->nEntries; i++) {
+        dbAtomicallyVersionInflightDecr(db, map->entries[i]);
+    }
+}
+
+////////////////////////////////////////////////////////////
+// Atomically helpers (internal):
+////////////////////////////////////////////////////////////
+
+static AtomicallyVersion* atomicallyFindVersionLocked(Atomically* atomically, int version) {
+    AtomicallyVersionList* node = atomically->allVersions;
+    while (node != NULL) {
+        if (node->version->version == version) {
+            return node->version;
+        }
+        node = node->next;
+    }
+    return NULL;
+}
+
+static AtomicallyVersion* atomicallyGetOrCreateVersionLocked(Atomically* atomically, int version) {
+    AtomicallyVersion* existing = atomicallyFindVersionLocked(atomically, version);
+    if (existing != NULL) {
+        return existing;
+    }
+
+    AtomicallyVersion* v = calloc(1, sizeof(AtomicallyVersion));
+    v->version = version;
+    v->atomically = atomically;
+    atomic_init(&v->inflightCount, 0);
+    v->isInit = false;
+    v->isNext = false;
+    v->hasConverged = false;
+    v->reaped = false;
+    v->statements = listOfEdgeToNew(8);
+    v->matches = listOfEdgeToNew(8);
+    // 1 ref owned by atomically->allVersions.
+    atomic_init(&v->rc, 1);
+
+    AtomicallyVersionList* node = malloc(sizeof(AtomicallyVersionList));
+    node->version = v;
+    node->next = atomically->allVersions;
+    atomically->allVersions = node;
+    return v;
+}
+
+VersionMap* versionMapNextVersions(Db* db, const VersionMap* map) {
+    (void)db;
+    if (map == NULL || map->nEntries == 0) { return NULL; }
+    AtomicallyVersion* nexts[map->nEntries];
+    for (int i = 0; i < map->nEntries; i++) {
+        Atomically* a = map->entries[i]->atomically;
+        int nextVer = map->entries[i]->version + 1;
+        pthread_mutex_lock(&a->mutex);
+        AtomicallyVersion* nv = atomicallyGetOrCreateVersionLocked(a, nextVer);
+        atomicallyVersionRetain(nv);
+        pthread_mutex_unlock(&a->mutex);
+        nexts[i] = nv;
+    }
+    VersionMap* ret = versionMapNew(map->nEntries, nexts);
+    for (int i = 0; i < map->nEntries; i++) {
+        atomicallyVersionRelease(nexts[i]);
+    }
+    return ret;
+}
+
+static bool statementChecker(void* db, uint64_t ref) {
+    return statementCheck((Db*) db, (StatementRef) { .val = ref });
+}
+static bool matchChecker(void* db, uint64_t ref) {
+    return matchCheck((Db*) db, (MatchRef) { .val = ref });
+}
+
+static bool dbRegisterStatementForVersionMap(Db* db, StatementRef ref, VersionMap* vmap) {
+    if (vmap == NULL) { return true; }
+    for (int i = 0; i < vmap->nEntries; i++) {
+        AtomicallyVersion* v = vmap->entries[i];
+        Atomically* a = v->atomically;
+        pthread_mutex_lock(&a->mutex);
+        if (v->reaped) {
+            pthread_mutex_unlock(&a->mutex);
+            return false;
+        }
+        if (!listOfEdgeToContains(v->statements, ref.val)) {
+            listOfEdgeToAdd(statementChecker, db, &v->statements, ref.val);
+        }
+        pthread_mutex_unlock(&a->mutex);
+    }
+    return true;
+}
+
+static bool dbRegisterMatchForVersionMap(Db* db, MatchRef ref, VersionMap* vmap) {
+    if (vmap == NULL) { return true; }
+    for (int i = 0; i < vmap->nEntries; i++) {
+        AtomicallyVersion* v = vmap->entries[i];
+        Atomically* a = v->atomically;
+        pthread_mutex_lock(&a->mutex);
+        if (v->reaped) {
+            pthread_mutex_unlock(&a->mutex);
+            return false;
+        }
+        if (!listOfEdgeToContains(v->matches, ref.val)) {
+            listOfEdgeToAdd(matchChecker, db, &v->matches, ref.val);
+        }
+        pthread_mutex_unlock(&a->mutex);
+    }
+    return true;
 }
 
 ////////////////////////////////////////////////////////////
@@ -540,6 +801,7 @@ Statement* statementUnsafeGet(Db* db, StatementRef ref) {
 
 static void statementDestroy(Statement* stmt);
 void statementRelease(Db* db, Statement* stmt) {
+    (void)db;
     if (genRcRelease(&stmt->genRc)) {
         statementDestroy(stmt);
     }
@@ -568,15 +830,53 @@ StatementRef statementRef(Db* db, Statement* stmt) {
     };
 }
 
-// Creates a new statement. Internal helper for the DB, not callable
-// from the outside (they need to insert into the DB as a complete
-// operation). Note: clause ownership transfers to the DB, which then
-// becomes responsible for freeing it. 
+static void statementDetailInit(StatementDetails* d,
+                                MatchRef parentMatch,
+                                VersionMap* vmap,
+                                long keepMs,
+                                const char* sourceFileName,
+                                int sourceLineNumber,
+                                Destructor* destructor,
+                                Match* parentMatchPtr,
+                                Match* inheritDestructorsFromMatch) {
+    d->parentMatch = parentMatch;
+    d->versionMap = versionMapRef(vmap);
+    d->keepMs = keepMs;
+    destructorSetInit(&d->destructorSet);
+    if (destructor != NULL) {
+        destructorSetAdd(&d->destructorSet, destructor);
+    }
+    if (parentMatchPtr != NULL) {
+        pthread_mutex_lock(&parentMatchPtr->destructorSetMutex);
+        destructorSetInherit(&d->destructorSet, &parentMatchPtr->destructorSet);
+        pthread_mutex_unlock(&parentMatchPtr->destructorSetMutex);
+    }
+    if (inheritDestructorsFromMatch != NULL && inheritDestructorsFromMatch != parentMatchPtr) {
+        pthread_mutex_lock(&inheritDestructorsFromMatch->destructorSetMutex);
+        destructorSetInherit(&d->destructorSet, &inheritDestructorsFromMatch->destructorSet);
+        pthread_mutex_unlock(&inheritDestructorsFromMatch->destructorSetMutex);
+    }
+    snprintf(d->sourceFileName, sizeof(d->sourceFileName),
+             "%s", sourceFileName != NULL ? sourceFileName : "<unknown>");
+    d->sourceLineNumber = sourceLineNumber;
+}
+
+static void statementDetailDestroy(StatementDetails* d) {
+    destructorSetReleaseAll(&d->destructorSet);
+    versionMapDropRef(d->versionMap);
+    d->versionMap = NULL;
+}
+
+// Creates a new statement with its initial StatementDetails entry.
+// Transfers ownership of `clause` to the DB.
 static StatementRef statementNew(Db* db, Clause* clause,
-                                 long keepMs, AtomicallyVersion* const* atomicallyVersions,
-                                 int atomicallyVersionsCount,
+                                 long keepMs, VersionMap* vmap,
                                  const char* sourceFileName,
-                                 int sourceLineNumber) {
+                                 int sourceLineNumber,
+                                 MatchRef parentMatch,
+                                 Destructor* destructor,
+                                 Match* parentMatchPtr,
+                                 Match* inheritDestructorsFromMatch) {
     StatementRef ret;
     Statement* stmt = NULL;
 
@@ -598,32 +898,27 @@ static StatementRef statementNew(Db* db, Clause* clause,
         }
     }
 
-    // We should now have exclusive access to stmt, as its rc
-    // is 0 and we were the ones who made it alive.
-
+    // We now have exclusive access to stmt.
     atomic_store(&stmt->clause, clause);
-    stmt->keepMs = keepMs;
+    snprintf(stmt->sourceFileName, sizeof(stmt->sourceFileName),
+             "%s", sourceFileName != NULL ? sourceFileName : "<unknown>");
+    stmt->sourceLineNumber = sourceLineNumber;
 
-    // inflightCount must start incremented so that no inherited
-    // version reports convergence (inflightCount = 0)
-    // before the first reaction is dispatched.
-    stmt->atomicallyVersionsCount = atomicallyVersionsCount;
-    stmt->atomicallyVersions = atomicallyVersionsCount == 0 ? NULL :
-        malloc(sizeof(AtomicallyVersion*) * atomicallyVersionsCount);
-    for (int i = 0; i < atomicallyVersionsCount; i++) {
-        stmt->atomicallyVersions[i] = atomicallyVersions[i];
-        atomicallyVersionRetain(atomicallyVersions[i]);
-        dbAtomicallyVersionInflightIncr(atomicallyVersions[i]);
-    }
-    stmt->parentCount = 1;
+    stmt->detailsCap = 4;
+    stmt->detailsLen = 1;
+    stmt->details = malloc(sizeof(StatementDetails) * stmt->detailsCap);
+    statementDetailInit(&stmt->details[0], parentMatch, vmap, keepMs,
+                        sourceFileName, sourceLineNumber,
+                        destructor, parentMatchPtr, inheritDestructorsFromMatch);
+    pthread_mutex_init(&stmt->detailsMutex, NULL);
+
+    atomic_store(&stmt->parentCount, 1);
     atomic_store(&stmt->queuedReactions, 0);
     stmt->keepRemovalPending = false;
     stmt->keepGeneration = 0;
     stmt->removing = false;
+    stmt->keepVersionMap = NULL;
     pthread_mutex_init(&stmt->lifecycleMutex, NULL);
-
-    destructorSetInit(&stmt->destructorSet);
-    pthread_mutex_init(&stmt->destructorSetMutex, NULL);
 
     stmt->childMatches = listOfEdgeToNew(8);
 
@@ -633,51 +928,83 @@ static StatementRef statementNew(Db* db, Clause* clause,
     pthread_mutex_init(&stmt->childMatchesMutex, &mta);
     pthread_mutexattr_destroy(&mta);
 
-    snprintf(stmt->sourceFileName, sizeof(stmt->sourceFileName),
-             "%s", sourceFileName);
-    stmt->sourceLineNumber = sourceLineNumber;
-
     return ret;
 }
 
 static void statementDestroy(Statement* stmt) {
-    stmt->parentCount = 0;
+    atomic_store(&stmt->parentCount, 0);
     // They should have removed the children first.
     assert(stmt->childMatches == NULL);
 
-    pthread_mutex_lock(&stmt->destructorSetMutex);
-    destructorSetReleaseAll(&stmt->destructorSet);
-    pthread_mutex_unlock(&stmt->destructorSetMutex);
+    pthread_mutex_lock(&stmt->detailsMutex);
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        statementDetailDestroy(&stmt->details[i]);
+    }
+    free(stmt->details);
+    stmt->details = NULL;
+    stmt->detailsLen = 0;
+    stmt->detailsCap = 0;
+    versionMapDropRef(stmt->keepVersionMap);
+    stmt->keepVersionMap = NULL;
+    pthread_mutex_unlock(&stmt->detailsMutex);
+    pthread_mutex_destroy(&stmt->detailsMutex);
 
     pthread_mutex_destroy(&stmt->lifecycleMutex);
-    for (int i = 0; i < stmt->atomicallyVersionsCount; i++) {
-        atomicallyVersionRelease(stmt->atomicallyVersions[i]);
-    }
-    free(stmt->atomicallyVersions);
+    pthread_mutex_destroy(&stmt->childMatchesMutex);
 
     Clause* stmtClause = statementClause(stmt);
-    // Marks this statement slot as being fully free and ready for
-    // reuse.
-    stmt->clause = NULL;
+    // Marks this statement slot as being fully free and ready for reuse.
+    atomic_store(&stmt->clause, NULL);
 
-    /* TracyCFreeS(stmt, 4); */
     clauseFree(stmtClause);
 }
 
-Clause* statementClause(Statement* stmt) { return stmt->clause; }
+Clause* statementClause(Statement* stmt) { return atomic_load(&stmt->clause); }
 
-AtomicallyVersion* const* statementAtomicallyVersions(Statement* stmt, int* count) {
-    *count = stmt->atomicallyVersionsCount;
-    return stmt->atomicallyVersions;
-}
 bool statementAtomicallyHasConverged(Statement* stmt) {
-    for (int i = 0; i < stmt->atomicallyVersionsCount; i++) {
-        if (!dbAtomicallyVersionHasConverged(stmt->atomicallyVersions[i])) return false;
+    bool converged = false;
+    pthread_mutex_lock(&stmt->detailsMutex);
+    if (stmt->detailsLen > 0) {
+        for (int i = 0; i < stmt->detailsLen; i++) {
+            if (versionMapIsCurrent(stmt->details[i].versionMap)) {
+                converged = true;
+                break;
+            }
+        }
+    } else {
+        pthread_mutex_lock(&stmt->lifecycleMutex);
+        bool keepPending = stmt->keepRemovalPending && !stmt->removing;
+        pthread_mutex_unlock(&stmt->lifecycleMutex);
+        if (keepPending && versionMapIsCurrent(stmt->keepVersionMap)) {
+            converged = true;
+        }
     }
-    return true;
+    pthread_mutex_unlock(&stmt->detailsMutex);
+    return converged;
 }
+
+int statementSnapshotVersionMaps(Statement* stmt, VersionMap** outMaps, int maxMaps) {
+    int count = 0;
+    pthread_mutex_lock(&stmt->detailsMutex);
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        VersionMap* vm = stmt->details[i].versionMap;
+        bool dup = false;
+        for (int j = 0; j < count; j++) {
+            if (versionMapEqual(outMaps[j], vm)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && count < maxMaps) {
+            outMaps[count++] = versionMapRef(vm);
+        }
+    }
+    pthread_mutex_unlock(&stmt->detailsMutex);
+    return count;
+}
+
 int statementParentCount(Statement* stmt) {
-    return stmt->parentCount;
+    return atomic_load(&stmt->parentCount);
 }
 
 char* statementSourceFileName(Statement* stmt) {
@@ -696,7 +1023,7 @@ int statementIncompleteChildMatchesCount(Db* db, Statement* stmt) {
         MatchRef childRef = { .val = stmt->childMatches->edges[i] };
         Match* child = matchAcquire(db, childRef);
         if (child != NULL) {
-            if (!child->isCompleted) { count++; }
+            if (!atomic_load(&child->isCompleted)) { count++; }
             matchRelease(db, child);
         }
     }
@@ -712,20 +1039,12 @@ void statementQueuedReactionsDecr(Statement* stmt) {
     atomic_fetch_sub(&stmt->queuedReactions, 1);
 }
 
-static bool matchChecker(void* db, uint64_t ref) {
-    return matchCheck((Db*) db, (MatchRef) { .val = ref });
-}
-// You must call this with the childMatchesMutex held.
+// You must call this with childMatchesMutex held.
 static void statementAddChildMatch(Db* db, Statement* stmt, MatchRef child) {
     listOfEdgeToAdd(&matchChecker, db,
                     &stmt->childMatches, child.val);
 }
 
-void statementAddDestructor(Statement* stmt, Destructor* d) {
-    pthread_mutex_lock(&stmt->destructorSetMutex);
-    destructorSetAdd(&stmt->destructorSet, d);
-    pthread_mutex_unlock(&stmt->destructorSetMutex);
-}
 static void releaseBundledDestructors(void* arg) {
     DestructorSet* snapshot = arg;
     destructorSetReleaseAll(snapshot);
@@ -737,65 +1056,225 @@ Destructor* destructorNewFromStatementDestructors(Statement** statements, int co
     destructorSetInit(snapshot);
     for (int i = 0; i < count; i++) {
         Statement* source = statements[i];
-        pthread_mutex_lock(&source->destructorSetMutex);
-        destructorSetInherit(snapshot, &source->destructorSet);
-        pthread_mutex_unlock(&source->destructorSetMutex);
+        pthread_mutex_lock(&source->detailsMutex);
+        for (int j = 0; j < source->detailsLen; j++) {
+            destructorSetInherit(snapshot, &source->details[j].destructorSet);
+        }
+        pthread_mutex_unlock(&source->detailsMutex);
     }
     return destructorNew(releaseBundledDestructors, snapshot);
 }
 
+// Helper: appends a new StatementDetails entry to `stmt` unless `stmt` is already
+// being removed. Revives a keep-pending statement if needed.
+// Sets *outIsNewVmap = true iff `stmt` did not previously have a detail with
+// an equal VersionMap.
+static bool statementAddDetail(Db* db, Statement* stmt,
+                               MatchRef parentMatch, VersionMap* vmap,
+                               long keepMs,
+                               const char* sourceFileName, int sourceLineNumber,
+                               Destructor* destructor,
+                               Match* parentMatchPtr,
+                               Match* inheritDestructorsFromMatch,
+                               bool* outIsNewVmap) {
+    if (outIsNewVmap) { *outIsNewVmap = false; }
 
-// Fails to increment parentCount if the statement is already being
-// removed. A kept statement with no current parents can be revived;
-// doing so invalidates its pending keep timer.
-bool statementTryIncrParentCount(Statement* stmt) {
+    pthread_mutex_lock(&stmt->detailsMutex);
     pthread_mutex_lock(&stmt->lifecycleMutex);
 
     bool canRevive = !stmt->removing &&
-        (stmt->parentCount > 0 || stmt->keepRemovalPending);
-    if (canRevive) {
-        stmt->parentCount++;
-        if (stmt->keepRemovalPending) {
-            stmt->keepRemovalPending = false;
-            stmt->keepGeneration++;
+        (stmt->detailsLen > 0 || stmt->keepRemovalPending);
+    if (!canRevive) {
+        pthread_mutex_unlock(&stmt->lifecycleMutex);
+        pthread_mutex_unlock(&stmt->detailsMutex);
+        return false;
+    }
+
+    bool alreadyHasVmap = false;
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        if (versionMapEqual(stmt->details[i].versionMap, vmap)) {
+            alreadyHasVmap = true;
+            break;
         }
     }
 
+    if (stmt->detailsLen == stmt->detailsCap) {
+        stmt->detailsCap = stmt->detailsCap == 0 ? 4 : stmt->detailsCap * 2;
+        stmt->details = realloc(stmt->details, sizeof(StatementDetails) * stmt->detailsCap);
+    }
+    statementDetailInit(&stmt->details[stmt->detailsLen],
+                        parentMatch, vmap, keepMs,
+                        sourceFileName, sourceLineNumber,
+                        destructor, parentMatchPtr, inheritDestructorsFromMatch);
+    stmt->detailsLen++;
+    atomic_store(&stmt->parentCount, stmt->detailsLen);
+
+    if (stmt->keepRemovalPending) {
+        stmt->keepRemovalPending = false;
+        stmt->keepGeneration++;
+        versionMapDropRef(stmt->keepVersionMap);
+        stmt->keepVersionMap = NULL;
+    }
+
     pthread_mutex_unlock(&stmt->lifecycleMutex);
-    return canRevive;
+
+    if (vmap != NULL && !alreadyHasVmap) {
+        if (!dbRegisterStatementForVersionMap(db, statementRef(db, stmt), vmap)) {
+            // A version in vmap was concurrently reaped; undo this detail!
+            stmt->detailsLen--;
+            statementDetailDestroy(&stmt->details[stmt->detailsLen]);
+            atomic_store(&stmt->parentCount, stmt->detailsLen);
+            pthread_mutex_unlock(&stmt->detailsMutex);
+            // Check if statement needs removal (it was kept alive only by this)
+            return false;
+        }
+    }
+
+    pthread_mutex_unlock(&stmt->detailsMutex);
+
+    if (outIsNewVmap) { *outIsNewVmap = !alreadyHasVmap; }
+    return true;
 }
 
-void statementDecrParentCountAndMaybeRemoveSelf(Db* db, Statement* stmt) {
+// Helper: after removing one or more details under detailsMutex, check if
+// detailsLen hit 0 and decide whether to remove immediately or schedule keep.
+// Must be called with detailsMutex held; unlocks detailsMutex before returning!
+static void statementMaybeTriggerRemovalUnlock(Db* db, Statement* stmt,
+                                               long keepMs, VersionMap* keepVmap,
+                                               bool ignoreKeep) {
     bool removeNow = false;
     bool scheduleKeepRemoval = false;
     uint64_t keepGeneration = 0;
 
     pthread_mutex_lock(&stmt->lifecycleMutex);
-    // stmt cannot be removing already, because in that case, we've
-    // already been called and parentCount is already 0. (so what
-    // parent would be left to call us?)
-    assert(!stmt->removing);
-    assert(stmt->parentCount > 0);
-
-    stmt->parentCount--;
-    if (stmt->parentCount == 0) {
-        if (stmt->keepMs > 0) {
+    atomic_store(&stmt->parentCount, stmt->detailsLen);
+    if (!stmt->removing && stmt->detailsLen == 0) {
+        if (!ignoreKeep && keepMs > 0) {
+            versionMapDropRef(stmt->keepVersionMap);
+            stmt->keepVersionMap = versionMapRef(keepVmap);
             stmt->keepRemovalPending = true;
             keepGeneration = ++stmt->keepGeneration;
             scheduleKeepRemoval = true;
         } else {
+            versionMapDropRef(stmt->keepVersionMap);
+            stmt->keepVersionMap = NULL;
+            stmt->keepRemovalPending = false;
             stmt->removing = true;
             removeNow = true;
         }
     }
     pthread_mutex_unlock(&stmt->lifecycleMutex);
+    pthread_mutex_unlock(&stmt->detailsMutex);
 
     if (scheduleKeepRemoval) {
-        sysmonScheduleRemoveAfter(statementRef(db, stmt), stmt->keepMs,
+        sysmonScheduleRemoveAfter(statementRef(db, stmt), (int)keepMs,
                                   keepGeneration);
     } else if (removeNow) {
         statementRemoveSelf(db, stmt, true);
     }
+}
+
+static void statementRemoveDetailsForParent(Db* db, Statement* stmt, MatchRef parentMatch) {
+    pthread_mutex_lock(&stmt->detailsMutex);
+    long maxKeepMs = 0;
+    VersionMap* keepVmap = NULL;
+    int removed = 0;
+    int writeIdx = 0;
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        if (stmt->details[i].parentMatch.val == parentMatch.val) {
+            if (stmt->details[i].keepMs > maxKeepMs) {
+                maxKeepMs = stmt->details[i].keepMs;
+                versionMapDropRef(keepVmap);
+                keepVmap = versionMapRef(stmt->details[i].versionMap);
+            }
+            statementDetailDestroy(&stmt->details[i]);
+            removed++;
+        } else {
+            if (writeIdx != i) {
+                stmt->details[writeIdx] = stmt->details[i];
+            }
+            writeIdx++;
+        }
+    }
+    stmt->detailsLen = writeIdx;
+    if (removed == 0) {
+        versionMapDropRef(keepVmap);
+        pthread_mutex_unlock(&stmt->detailsMutex);
+        return;
+    }
+    statementMaybeTriggerRemovalUnlock(db, stmt, maxKeepMs, keepVmap, false);
+    versionMapDropRef(keepVmap);
+}
+
+static void statementRemoveDetailsForVersion(Db* db, Statement* stmt, AtomicallyVersion* oldVer) {
+    pthread_mutex_lock(&stmt->detailsMutex);
+    int removed = 0;
+    int writeIdx = 0;
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        if (versionMapContainsVersion(stmt->details[i].versionMap, oldVer)) {
+            statementDetailDestroy(&stmt->details[i]);
+            removed++;
+        } else {
+            if (writeIdx != i) {
+                stmt->details[writeIdx] = stmt->details[i];
+            }
+            writeIdx++;
+        }
+    }
+    stmt->detailsLen = writeIdx;
+
+    bool reapKept = (stmt->detailsLen == 0 &&
+                     stmt->keepVersionMap != NULL &&
+                     versionMapContainsVersion(stmt->keepVersionMap, oldVer));
+    if (removed == 0 && !reapKept) {
+        pthread_mutex_unlock(&stmt->detailsMutex);
+        return;
+    }
+    // Superseded version reap bypasses keepMs so old versions disappear cleanly
+    // as soon as the newer version has converged.
+    statementMaybeTriggerRemovalUnlock(db, stmt, 0, NULL, true);
+}
+
+// Used by Hold! and dbRetractStatements (removes one unparented detail, or if
+// none, one detail).
+void statementDecrParentCountAndMaybeRemoveSelf(Db* db, Statement* stmt) {
+    pthread_mutex_lock(&stmt->detailsMutex);
+    if (stmt->detailsLen == 0) {
+        pthread_mutex_unlock(&stmt->detailsMutex);
+        return;
+    }
+    // Prefer removing an unparented unversioned detail (Hold!/Assert!),
+    // then any unparented detail (Claim -init/-next), else last detail.
+    int victim = -1;
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        if (matchRefIsNull(stmt->details[i].parentMatch) &&
+            stmt->details[i].versionMap == NULL) {
+            victim = i;
+            break;
+        }
+    }
+    if (victim == -1) {
+        for (int i = 0; i < stmt->detailsLen; i++) {
+            if (matchRefIsNull(stmt->details[i].parentMatch)) {
+                victim = i;
+                break;
+            }
+        }
+    }
+    if (victim == -1) {
+        victim = stmt->detailsLen - 1;
+    }
+
+    long keepMs = stmt->details[victim].keepMs;
+    VersionMap* keepVmap = keepMs > 0 ? versionMapRef(stmt->details[victim].versionMap) : NULL;
+    statementDetailDestroy(&stmt->details[victim]);
+    for (int i = victim; i < stmt->detailsLen - 1; i++) {
+        stmt->details[i] = stmt->details[i + 1];
+    }
+    stmt->detailsLen--;
+
+    statementMaybeTriggerRemovalUnlock(db, stmt, keepMs, keepVmap, false);
+    versionMapDropRef(keepVmap);
 }
 
 // Carry out a keep timer only if it still belongs to the same zero-parent
@@ -803,26 +1282,30 @@ void statementDecrParentCountAndMaybeRemoveSelf(Db* db, Statement* stmt) {
 void statementKeepExpired(Db* db, Statement* stmt, uint64_t keepGeneration) {
     bool removeNow = false;
 
+    pthread_mutex_lock(&stmt->detailsMutex);
     pthread_mutex_lock(&stmt->lifecycleMutex);
     if (!stmt->removing &&
         stmt->keepRemovalPending &&
         stmt->keepGeneration == keepGeneration &&
-        stmt->parentCount == 0) {
+        atomic_load(&stmt->parentCount) == 0) {
+        versionMapDropRef(stmt->keepVersionMap);
+        stmt->keepVersionMap = NULL;
         stmt->keepRemovalPending = false;
         stmt->removing = true;
         removeNow = true;
     }
     pthread_mutex_unlock(&stmt->lifecycleMutex);
+    pthread_mutex_unlock(&stmt->detailsMutex);
 
     if (removeNow) {
         statementRemoveSelf(db, stmt, true);
     }
 }
 
-// Call statementRemoveSelf when ALL of the statement's parents
-// (matches or other) are removed (parentCount has hit 0).
+// Call statementRemoveSelf when ALL of the statement's supports
+// are removed (detailsLen / parentCount has hit 0).
 void statementRemoveSelf(Db* db, Statement* stmt, bool doDeindex) {
-    assert(stmt->parentCount == 0);
+    assert(atomic_load(&stmt->parentCount) == 0);
 
     if (doDeindex) {
         uint64_t results[100]; int resultsCount;
@@ -848,8 +1331,6 @@ void statementRemoveSelf(Db* db, Statement* stmt, bool doDeindex) {
         epochEnd();
     }
 
-    /* printf("reactToRemovedStatement: s%d:%d (%s)\n", stmt - &db->statementPool[0], stmt->gen, */
-    /*        clauseToString(stmt->clause)); */
     pthread_mutex_lock(&stmt->childMatchesMutex);
     ListOfEdgeTo* childMatches = stmt->childMatches;
     assert(childMatches != NULL);
@@ -888,6 +1369,7 @@ Match* matchAcquire(Db* db, MatchRef ref) {
 }
 static void matchDestroy(Match* match);
 void matchRelease(Db* db, Match* match) {
+    (void)db;
     if (genRcRelease(&match->genRc)) {
         matchDestroy(match);
     }
@@ -907,7 +1389,17 @@ MatchRef matchRef(Db* db, Match* match) {
     };
 }
 
-static MatchRef matchNew(Db* db, int workerThreadIndex) {
+WhenKind matchWhenKind(Match* m) {
+    return m->whenKind;
+}
+
+VersionMap* matchBodyVersionMap(Match* m) {
+    return versionMapRef(m->bodyVmap);
+}
+
+static MatchRef matchNew(Db* db, int workerThreadIndex, WhenKind whenKind,
+                         int nParents, StatementRef parents[],
+                         VersionMap* bodyVmap, VersionMap* inflightVmap) {
     MatchRef ret;
     Match* match = NULL;
 
@@ -930,22 +1422,38 @@ static MatchRef matchNew(Db* db, int workerThreadIndex) {
         }
     }
 
-    // We should have exclusive access to match right now.
+    // Exclusive access to match.
+    match->workerThreadIndex = workerThreadIndex;
+    match->whenKind = whenKind;
+    match->nParents = nParents;
+    for (int i = 0; i < nParents && i < 2; i++) {
+        match->parents[i] = parents[i];
+    }
+    match->bodyVmap = versionMapRef(bodyVmap);
+    atomic_store(&match->isCompleted, false);
 
     atomic_store_explicit(&match->childStatements, listOfEdgeToNew(8), memory_order_relaxed);
-    match->parentWasRemoved = false;
+    match->atomicChildStatements = listOfEdgeToNew(8);
+
+    match->vmapsCap = 4;
+    match->vmapsLen = 0;
+    match->vmaps = malloc(sizeof(VersionMap*) * match->vmapsCap);
+
+    match->pendingPinsCap = 0;
+    match->pendingPinsLen = 0;
+    match->pendingPins = NULL;
+
+    match->inflightVmap = versionMapRef(inflightVmap);
+
+    match->heldNextVersions = NULL;
+    match->heldNextCount = 0;
+    match->heldNextCap = 0;
 
     pthread_mutexattr_t mta;
     pthread_mutexattr_init(&mta);
     pthread_mutexattr_settype(&mta, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&match->childStatementsMutex, &mta);
     pthread_mutexattr_destroy(&mta);
-
-    match->atomicallyVersions = NULL;
-    match->atomicallyVersionsCount = 0;
-    match->pinnedAtomicallyVersion = NULL;
-    match->workerThreadIndex = workerThreadIndex;
-    match->isCompleted = false;
 
     destructorSetInit(&match->destructorSet);
     pthread_mutex_init(&match->destructorSetMutex, NULL);
@@ -961,65 +1469,130 @@ static void matchDestroy(Match* match) {
     pthread_mutex_lock(&match->destructorSetMutex);
     destructorSetReleaseAll(&match->destructorSet);
     pthread_mutex_unlock(&match->destructorSetMutex);
+    pthread_mutex_destroy(&match->destructorSetMutex);
 
-    for (int i = 0; i < match->atomicallyVersionsCount; i++) {
-        atomicallyVersionRelease(match->atomicallyVersions[i]);
+    pthread_mutex_lock(&match->childStatementsMutex);
+    for (int i = 0; i < match->vmapsLen; i++) {
+        versionMapDropRef(match->vmaps[i]);
     }
-    free(match->atomicallyVersions);
+    free(match->vmaps);
+    match->vmaps = NULL;
+    match->vmapsLen = 0;
+    match->vmapsCap = 0;
+
+    // pendingPins should already have been drained or abandoned.
+    assert(match->pendingPinsLen == 0);
+    free(match->pendingPins);
+    match->pendingPins = NULL;
+
+    versionMapDropRef(match->bodyVmap);
+    match->bodyVmap = NULL;
+
+    // inflightVmap and heldNextVersions should have been discharged in
+    // dbFinishMatch (or left NULL on abort).
+    versionMapDropRef(match->inflightVmap);
+    match->inflightVmap = NULL;
+
+    for (int i = 0; i < match->heldNextCount; i++) {
+        atomicallyVersionRelease(match->heldNextVersions[i]);
+    }
+    free(match->heldNextVersions);
+    match->heldNextVersions = NULL;
+    match->heldNextCount = 0;
+
+    free(match->atomicChildStatements);
+    match->atomicChildStatements = NULL;
+    pthread_mutex_unlock(&match->childStatementsMutex);
+    pthread_mutex_destroy(&match->childStatementsMutex);
 
     // Release store: synchronizes with matchNew's acquire load so that
     // all writes above are visible before the slot is reused.
     atomic_store_explicit(&match->childStatements, NULL, memory_order_release);
 }
 
-AtomicallyVersion* const* matchAtomicallyVersions(Match* m, int* count) {
-    *count = m->atomicallyVersionsCount;
-    return m->atomicallyVersions;
-}
-
-static bool statementChecker(void* db, uint64_t ref) {
-    return statementCheck((Db*) db, (StatementRef) { .val = ref });
-}
-// You must call this with the childStatementsMutex held.
-static void matchAddChildStatement(Db* db, Match* match, StatementRef child) {
+// You must call this with childStatementsMutex held.
+static void matchAddChildStatement(Db* db, Match* match, StatementRef child, bool isNonAtomicChild) {
     ListOfEdgeTo* list = atomic_load_explicit(&match->childStatements, memory_order_relaxed);
     listOfEdgeToAdd(statementChecker, db, &list, child.val);
     atomic_store_explicit(&match->childStatements, list, memory_order_relaxed);
+
+    if (!isNonAtomicChild && match->whenKind == WHEN_NORMAL && match->atomicChildStatements != NULL) {
+        if (!listOfEdgeToContains(match->atomicChildStatements, child.val)) {
+            listOfEdgeToAdd(statementChecker, db, &match->atomicChildStatements, child.val);
+        }
+    }
+}
+
+static bool matchHasVmapLocked(Match* match, const VersionMap* vmap) {
+    for (int i = 0; i < match->vmapsLen; i++) {
+        if (versionMapEqual(match->vmaps[i], vmap)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool matchHasPendingPinLocked(Match* match, const VersionMap* vmap) {
+    for (int i = 0; i < match->pendingPinsLen; i++) {
+        if (versionMapEqual(match->pendingPins[i], vmap)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void matchAppendVmapLocked(Match* match, VersionMap* vmap) {
+    if (match->vmapsLen == match->vmapsCap) {
+        match->vmapsCap = match->vmapsCap == 0 ? 4 : match->vmapsCap * 2;
+        match->vmaps = realloc(match->vmaps, sizeof(VersionMap*) * match->vmapsCap);
+    }
+    match->vmaps[match->vmapsLen++] = versionMapRef(vmap);
+}
+
+static void matchAppendPendingPinLocked(Match* match, VersionMap* vmap) {
+    if (match->pendingPinsLen == match->pendingPinsCap) {
+        match->pendingPinsCap = match->pendingPinsCap == 0 ? 4 : match->pendingPinsCap * 2;
+        match->pendingPins = realloc(match->pendingPins, sizeof(VersionMap*) * match->pendingPinsCap);
+    }
+    match->pendingPins[match->pendingPinsLen++] = versionMapRef(vmap);
 }
 
 bool matchRetractStatement(Db* db, Match* match, StatementRef ref) {
     if (match == NULL) { return false; }
 
-    // Claim the child edges before releasing them, so match teardown
-    // cannot release the same ownership a second time.
     pthread_mutex_lock(&match->childStatementsMutex);
     ListOfEdgeTo* children = atomic_load_explicit(&match->childStatements, memory_order_relaxed);
     size_t removed = children == NULL || children == CHILD_STATEMENTS_REMOVING
         ? 0 : listOfEdgeToRemove(children, ref.val);
+    if (removed > 0 && match->atomicChildStatements != NULL) {
+        listOfEdgeToRemove(match->atomicChildStatements, ref.val);
+    }
     pthread_mutex_unlock(&match->childStatementsMutex);
 
     if (removed == 0) { return false; }
 
     Statement* stmt = statementAcquire(db, ref);
     if (stmt != NULL) {
-        for (size_t i = 0; i < removed; i++) {
-            statementDecrParentCountAndMaybeRemoveSelf(db, stmt);
-        }
+        statementRemoveDetailsForParent(db, stmt, matchRef(db, match));
         statementRelease(db, stmt);
     }
     return true;
 }
+
 void matchAddDestructor(Match* m, Destructor* d) {
     pthread_mutex_lock(&m->destructorSetMutex);
     destructorSetAdd(&m->destructorSet, d);
     pthread_mutex_unlock(&m->destructorSetMutex);
 }
+
 void matchInheritStatementDestructors(Match* match, Statement* stmt) {
-    pthread_mutex_lock(&stmt->destructorSetMutex);
+    pthread_mutex_lock(&stmt->detailsMutex);
     pthread_mutex_lock(&match->destructorSetMutex);
-    destructorSetInherit(&match->destructorSet, &stmt->destructorSet);
+    for (int i = 0; i < stmt->detailsLen; i++) {
+        destructorSetInherit(&match->destructorSet, &stmt->details[i].destructorSet);
+    }
     pthread_mutex_unlock(&match->destructorSetMutex);
-    pthread_mutex_unlock(&stmt->destructorSetMutex);
+    pthread_mutex_unlock(&stmt->detailsMutex);
 }
 
 bool matchIsAlive(Match* match) {
@@ -1027,60 +1600,169 @@ bool matchIsAlive(Match* match) {
     return state.alive;
 }
 
-void matchCompleted(Match* match) {
-    match->isCompleted = true;
-}
-// Call matchRemoveSelf when ANY of the match's parent statements is
-// removed.
-//
 void matchRemoveSelf(Db* db, Match* match) {
-    /* assert(match > &db->matchPool[0] && match < &db->matchPool[65536]); */
-    AtomicallyVersion* version = atomic_load(&match->pinnedAtomicallyVersion);
-    if (version != NULL) {
-        // Version objects outlive their roots. Record the first removal,
-        // without extending the grace period when another parent is removed.
-        int64_t expected = 0;
-        atomic_compare_exchange_strong(&version->parentRemovedTime, &expected,
-                                        timestamp_get(CLOCK_MONOTONIC));
-        match->parentWasRemoved = true;
-        if (atomic_load(&match->pinnedAtomicallyVersion) != NULL) {
-            return;
-        }
-        // The reaper cleared the pin between our two loads. Exactly one of
-        // us must claim removal.
-        if (!atomic_exchange(&match->parentWasRemoved, false)) {
-            return;
-        }
-    }
-
-    // Walk through each child statement and remove this match as a
-    // parent of that statement.
     pthread_mutex_lock(&match->childStatementsMutex);
     ListOfEdgeTo* childStatements = atomic_load_explicit(&match->childStatements, memory_order_relaxed);
     if (childStatements == NULL || childStatements == CHILD_STATEMENTS_REMOVING) {
-        // Someone else has done / is doing removal. Abort.
         pthread_mutex_unlock(&match->childStatementsMutex);
         return;
     }
-    // This blocks further child statements from being added to this
-    // match (if they were added, then we wouldn't be able to remove
-    // them).
     atomic_store_explicit(&match->childStatements, CHILD_STATEMENTS_REMOVING, memory_order_relaxed);
     genRcMarkAsDead(&match->genRc);
+
+    // Steal any pendingPins so we discharge their inflight counts cleanly.
+    VersionMap** abandonedPins = match->pendingPins;
+    int nAbandonedPins = match->pendingPinsLen;
+    match->pendingPins = NULL;
+    match->pendingPinsLen = 0;
+    match->pendingPinsCap = 0;
+
     pthread_mutex_unlock(&match->childStatementsMutex);
+
+    MatchRef selfRef = matchRef(db, match);
 
     for (size_t i = 0; i < childStatements->nEdges; i++) {
         StatementRef childRef = { .val = childStatements->edges[i] };
         Statement* child = statementAcquire(db, childRef);
         if (child != NULL) {
-            statementDecrParentCountAndMaybeRemoveSelf(db, child);
+            statementRemoveDetailsForParent(db, child, selfRef);
             statementRelease(db, child);
         }
     }
     free(childStatements);
 
-    if (!match->isCompleted) {
-        workerRequestCancellation(match->workerThreadIndex, matchRef(db, match));
+    for (int i = 0; i < nAbandonedPins; i++) {
+        versionMapInflightDecr(db, abandonedPins[i]);
+        versionMapDropRef(abandonedPins[i]);
+    }
+    free(abandonedPins);
+
+    if (!atomic_load(&match->isCompleted)) {
+        workerRequestCancellation(match->workerThreadIndex, selfRef);
+    }
+}
+
+static void matchPropagatePin(Db* db, Match* match, VersionMap* pinVmap,
+                              StatementRef* childRefs, int nChildRefs) {
+    if (match->whenKind != WHEN_NORMAL || nChildRefs == 0) {
+        return;
+    }
+    MatchRef mRef = matchRef(db, match);
+    for (int i = 0; i < nChildRefs; i++) {
+        Statement* child = statementAcquire(db, childRefs[i]);
+        if (child == NULL) { continue; }
+
+        bool isNewVmap = false;
+        bool added = statementAddDetail(db, child, mRef, pinVmap,
+                                        0, statementSourceFileName(child),
+                                        statementSourceLineNumber(child),
+                                        NULL, match, NULL, &isNewVmap);
+        if (added && isNewVmap && db->onInsert != NULL) {
+            epochBegin();
+            const Trie* currentTrie = db->clauseToStatementRef;
+            db->onInsert(childRefs[i], pinVmap, currentTrie);
+            epochEnd();
+        }
+        statementRelease(db, child);
+    }
+}
+
+void dbFinishMatch(Db* db, Match* match) {
+    // 1. Mark bodyFinished and steal pendingPins + atomicChildStatements.
+    pthread_mutex_lock(&match->childStatementsMutex);
+    atomic_store(&match->isCompleted, true);
+
+    ListOfEdgeTo* cs = atomic_load_explicit(&match->childStatements, memory_order_relaxed);
+    bool alive = (cs != NULL && cs != CHILD_STATEMENTS_REMOVING);
+
+    VersionMap** pins = match->pendingPins;
+    int nPins = match->pendingPinsLen;
+    match->pendingPins = NULL;
+    match->pendingPinsLen = 0;
+    match->pendingPinsCap = 0;
+
+    int nAtomicChildren = 0;
+    StatementRef* atomicChildren = NULL;
+    if (alive && nPins > 0 && match->whenKind == WHEN_NORMAL &&
+        match->atomicChildStatements != NULL && match->atomicChildStatements->nEdges > 0) {
+        nAtomicChildren = (int)match->atomicChildStatements->nEdges;
+        atomicChildren = malloc(sizeof(StatementRef) * nAtomicChildren);
+        for (int i = 0; i < nAtomicChildren; i++) {
+            atomicChildren[i] = (StatementRef) { .val = match->atomicChildStatements->edges[i] };
+        }
+    }
+
+    // Also attach each drained pinVmap to match->vmaps while holding mutex
+    // (if match is still alive and pinVmap hasn't already been reaped).
+    bool* pinActive = nPins > 0 ? calloc(nPins, sizeof(bool)) : NULL;
+    if (alive) {
+        MatchRef mRef = matchRef(db, match);
+        for (int i = 0; i < nPins; i++) {
+            if (!matchHasVmapLocked(match, pins[i])) {
+                if (dbRegisterMatchForVersionMap(db, mRef, pins[i])) {
+                    matchAppendVmapLocked(match, pins[i]);
+                    pinActive[i] = true;
+                }
+            }
+        }
+    }
+
+    // Strip any vmaps that were superseded while body was running.
+    if (alive) {
+        int writeIdx = 0;
+        for (int i = 0; i < match->vmapsLen; i++) {
+            if (versionMapNotSuperseded(match->vmaps[i])) {
+                match->vmaps[writeIdx++] = match->vmaps[i];
+            } else {
+                versionMapDropRef(match->vmaps[i]);
+            }
+        }
+        match->vmapsLen = writeIdx;
+    }
+
+    // Steal body inflightVmap and heldNextVersions so we discharge them
+    // outside the mutex.
+    VersionMap* bodyInflight = match->inflightVmap;
+    match->inflightVmap = NULL;
+
+    AtomicallyVersion** heldNexts = match->heldNextVersions;
+    int nHeldNexts = match->heldNextCount;
+    match->heldNextVersions = NULL;
+    match->heldNextCount = 0;
+    match->heldNextCap = 0;
+
+    bool shouldRemoveNow = alive && (match->vmapsLen == 0) && (match->pendingPinsLen == 0);
+    pthread_mutex_unlock(&match->childStatementsMutex);
+
+    // 2. Propagate each drained pin to atomic child statements, then release
+    //    each pin's inflight count!
+    for (int i = 0; i < nPins; i++) {
+        if (pinActive[i]) {
+            matchPropagatePin(db, match, pins[i], atomicChildren, nAtomicChildren);
+        }
+        versionMapInflightDecr(db, pins[i]);
+        versionMapDropRef(pins[i]);
+    }
+    free(pinActive);
+    free(pins);
+    free(atomicChildren);
+
+    // 3. Discharge body's held inflight counts!
+    if (bodyInflight != NULL) {
+        versionMapInflightDecr(db, bodyInflight);
+        versionMapDropRef(bodyInflight);
+    }
+
+    for (int i = 0; i < nHeldNexts; i++) {
+        dbAtomicallyVersionInflightDecr(db, heldNexts[i]);
+        atomicallyVersionRelease(heldNexts[i]);
+    }
+    free(heldNexts);
+
+    // 4. If all vmaps of this match were reaped while the body was running,
+    //    remove the match now.
+    if (shouldRemoveNow) {
+        matchRemoveSelf(db, match);
     }
 }
 
@@ -1088,7 +1770,7 @@ void matchRemoveSelf(Db* db, Match* match) {
 // Database:
 ////////////////////////////////////////////////////////////
 
-Db* dbNew() {
+Db* dbNew(void) {
     Db* ret = calloc(sizeof(Db), 1);
 
     ret->statementPool[0].genRc = (GenRc) { .gen = -1, .rc = 0 };
@@ -1099,9 +1781,6 @@ Db* dbNew() {
 
     ret->clauseToStatementRef = trieNew();
 
-    sh_new_arena(ret->holds);
-    mutexInit(&ret->holdsMutex);
-
     mutexInit(&ret->atomicallysMutex);
 
     return ret;
@@ -1109,17 +1788,25 @@ Db* dbNew() {
 
 // Used by trie-graph.folk. Avoid if you can.
 void dbLockClauseToStatementRef(Db* db) {
+    (void)db;
     epochBegin();
 }
 const Trie* dbGetClauseToStatementRef(Db* db) {
     return db->clauseToStatementRef;
 }
 void dbUnlockClauseToStatementRef(Db* db) {
+    (void)db;
     epochEnd();
 }
 
 void dbSetOnInsertCallback(Db* db, DbOnInsertFn onInsert) {
     db->onInsert = onInsert;
+}
+void dbSetOnConvergedCallback(Db* db, DbOnConvergedFn onConverged) {
+    db->onConverged = onConverged;
+}
+void dbSetOnLookaheadWakeCallback(Db* db, DbOnLookaheadWakeFn onLookaheadWake) {
+    db->onLookaheadWake = onLookaheadWake;
 }
 
 // Query
@@ -1156,248 +1843,345 @@ ResultSet* dbQuery(Db* db, Clause* pattern) {
     return resultSet;
 }
 
-Atomically* dbGetOrCreateAtomically(Db* db, const char* key, int64_t timeout) {
+////////////////////////////////////////////////////////////
+// Atomically, Convergence, and Reaping:
+////////////////////////////////////////////////////////////
+
+Atomically* dbGetOrCreateAtomically(Db* db, const char* key) {
     mutexLock(&db->atomicallysMutex);
 
     Atomically* atomically = NULL;
-    for (unsigned long i = 0; i < sizeof(db->atomicallys)/sizeof(db->atomicallys[0]); i++) {
+    size_t cap = sizeof(db->atomicallys) / sizeof(db->atomicallys[0]);
+    for (size_t i = 0; i < cap; i++) {
         if (db->atomicallys[i].key != NULL &&
             strcmp(db->atomicallys[i].key, key) == 0) {
-
             atomically = &db->atomicallys[i];
             break;
         }
     }
     if (atomically == NULL) {
-        for (unsigned long i = 0; i < sizeof(db->atomicallys)/sizeof(db->atomicallys[0]); i++) {
+        for (size_t i = 0; i < cap; i++) {
             if (db->atomicallys[i].key == NULL) {
                 atomically = &db->atomicallys[i];
-                atomically->key = strdup(key);
-                atomically->nextNumber = 0;
+                pthread_mutex_init(&atomically->mutex, NULL);
+                atomic_store(&atomically->nextVersion, 0);
+                atomic_store(&atomically->latestConvergedNumber, -1);
                 atomically->allVersions = NULL;
-                atomically->latestConvergedNumber = -1;
+                atomic_store(&atomically->key, strdup(key));
                 break;
             }
         }
     }
     if (atomically == NULL) {
-        fprintf(stderr, "dbGetOrCreateAtomicallyByKey: Ran out of Atomically slots\n");
+        fprintf(stderr, "dbGetOrCreateAtomically: Ran out of Atomically slots\n");
         exit(1);
     }
-    atomically->timeout = timeout;
     mutexUnlock(&db->atomicallysMutex);
     return atomically;
 }
 
-// Called with the root's parent locks held, before linking the root to them.
-static AtomicallyVersion* dbFreshAtomicallyVersion(Db* db, Atomically* atomically,
-                                                  MatchRef rootMatchRef) {
-    AtomicallyVersion* atomicallyVersion = malloc(sizeof(AtomicallyVersion));
-    atomicallyVersion->atomically = atomically;
+VersionMap* dbAcquireInitVersion(Db* db, Atomically* atomically) {
+    (void)db;
+    pthread_mutex_lock(&atomically->mutex);
+    int ver = atomic_fetch_add(&atomically->nextVersion, 1);
+    AtomicallyVersion* v = atomicallyGetOrCreateVersionLocked(atomically, ver);
+    assert(!v->isNext);
+    v->isInit = true;
+    atomic_fetch_add(&v->inflightCount, 1);
+    atomicallyVersionRetain(v);
+    pthread_mutex_unlock(&atomically->mutex);
 
-    // 1 ref for atomically->allVersions, 1 ref returned for rootMatch->atomicallyVersions.
-    atomic_init(&atomicallyVersion->rc, 2);
-
-    atomicallyVersion->number = atomically->nextNumber++;
-    // An AtomicallyVersion starts unconverged (inflightCount > 0).
-    // The caller owns this inflightCount = 1; it must decr when
-    // finished. Downstream queued reactions and matches will in turn
-    // do their own matching incr and decr on inflightCount.
-    atomicallyVersion->inflightCount = 1;
-    atomicallyVersion->hasConverged = false;
-    atomicallyVersion->parentRemovedTime = 0;
-    atomicallyVersion->rootMatch = matchAcquire(db, rootMatchRef);
-    assert(atomicallyVersion->rootMatch != NULL);
-    atomicallyVersion->rootMatch->pinnedAtomicallyVersion = atomicallyVersion;
-
-    // Add this version to atomically->allVersions list
-    AtomicallyVersionList* newNode = malloc(sizeof(AtomicallyVersionList));
-    newNode->version = atomicallyVersion;
-
-    AtomicallyVersionList* oldList;
-    do {
-        oldList = atomically->allVersions;
-        newNode->next = oldList;
-    } while (!atomic_compare_exchange_weak(&atomically->allVersions,
-                                           &oldList,
-                                           newNode));
-
-    return atomicallyVersion;
+    VersionMap* ret = versionMapSingleton(v);
+    atomicallyVersionRelease(v);
+    return ret;
 }
-static void dbAtomicallyReapAllVersions(Db* db, Atomically* atomically,
-                                        AtomicallyVersion* newlyConvergedVersion,
-                                        int64_t now) {
-    // Swap out the entire list atomically, then process it after the
-    // CAS loop.
-    AtomicallyVersionList* allVersions;
-    do {
-        allVersions = atomically->allVersions;
-    } while (!atomic_compare_exchange_weak(&atomically->allVersions,
-                                           &allVersions,
-                                           NULL));
 
-    // Now we have exclusive ownership of allVersions. Process it to
-    // separate old versions.
-    AtomicallyVersionList* newList = NULL;
-    AtomicallyVersionList* x = allVersions;
-    while (x != NULL) {
-        AtomicallyVersionList* next = x->next;
-        int64_t removedAt = x->version == NULL ? 0 : x->version->parentRemovedTime;
-        if (x->version != NULL &&
-            (newlyConvergedVersion == NULL ||
-             x->version->number < newlyConvergedVersion->number) &&
-            (now == 0 || (x->version->inflightCount == 0 &&
-                          removedAt != 0 && now - removedAt > atomically->timeout))) {
-            // Old version - clear and free it
-            AtomicallyVersion* version = x->version;
-            Match* rootMatch = version->rootMatch;
-            version->rootMatch = NULL;
-            if (rootMatch != NULL) {
-                atomic_store(&rootMatch->pinnedAtomicallyVersion, NULL);
-                if (atomic_exchange(&rootMatch->parentWasRemoved, false)) {
-                    matchRemoveSelf(db, rootMatch);
-                }
-                matchRelease(db, rootMatch);
-            }
-            free(x);
-            atomicallyVersionRelease(version);
-        } else {
-            // Keep this version - add to new list
-            x->next = newList;
-            newList = x;
-        }
-        x = next;
+VersionMap* dbAcquireNextVersion(Db* db, Atomically* atomically, Match* match,
+                                 bool* outDropped, const char** outError) {
+    (void)db;
+    if (outDropped) { *outDropped = false; }
+    if (outError) { *outError = NULL; }
+
+    if (match == NULL) {
+        if (outError) { *outError = "Claim -next requires an enclosing atomic match"; }
+        return NULL;
     }
 
-    // Write back the filtered list. We need to handle
-    // concurrently-added versions. Find the tail of newList once,
-    // then use CAS loop to atomically append.
-    if (newList != NULL) {
-        // Find the end of newList (which was built in reverse order)
-        AtomicallyVersionList* tail = newList;
-        while (tail->next != NULL) {
-            tail = tail->next;
-        }
-
-        // CAS loop to atomically set tail->next and update allVersions
-        AtomicallyVersionList* expected;
-        do {
-            expected = atomically->allVersions;
-            tail->next = expected;  // Point tail to current head
-        } while (!atomic_compare_exchange_weak(&atomically->allVersions,
-                                               &expected,
-                                               newList));
+    AtomicallyVersion* curV = versionMapFindAtomically(match->bodyVmap, atomically);
+    if (curV == NULL) {
+        if (outError) { *outError = "Claim -next key is not in current match's version map"; }
+        return NULL;
     }
-    // Note: If newList is NULL (all versions were reaped), we
-    // don't write anything back.  Concurrently-added versions
-    // remain in allVersions and will be handled on next
-    // convergence.
-}
-void dbGarbageCollectAtomicallys(Db* db, int64_t now) {
-    mutexLock(&db->atomicallysMutex);
-    for (int i = 0; i < sizeof(db->atomicallys)/sizeof(db->atomicallys[0]); i++) {
-        if (db->atomicallys[i].key != NULL &&
-            db->atomicallys[i].timeout > 0) {
 
-            dbAtomicallyReapAllVersions(db, &db->atomicallys[i], NULL, now);
+    int nextVer = curV->version + 1;
+
+    pthread_mutex_lock(&atomically->mutex);
+    // Drop stale -next if nextVer already converged or was already claimed by -init.
+    if (nextVer <= atomic_load(&atomically->latestConvergedNumber)) {
+        pthread_mutex_unlock(&atomically->mutex);
+        if (outDropped) { *outDropped = true; }
+        return NULL;
+    }
+    AtomicallyVersion* v = atomicallyFindVersionLocked(atomically, nextVer);
+    if (v != NULL && v->isInit) {
+        pthread_mutex_unlock(&atomically->mutex);
+        if (outDropped) { *outDropped = true; }
+        return NULL;
+    }
+    if (v == NULL) {
+        v = atomicallyGetOrCreateVersionLocked(atomically, nextVer);
+    }
+    v->isNext = true;
+    int curAlloc = atomic_load(&atomically->nextVersion);
+    while (curAlloc <= nextVer &&
+           !atomic_compare_exchange_weak(&atomically->nextVersion, &curAlloc, nextVer + 1)) {
+    }
+    atomicallyVersionRetain(v);
+    pthread_mutex_unlock(&atomically->mutex);
+
+    // Ensure match holds an inflightCount on v until match finishes its body.
+    pthread_mutex_lock(&match->childStatementsMutex);
+    bool alreadyHeld = false;
+    for (int i = 0; i < match->heldNextCount; i++) {
+        if (match->heldNextVersions[i] == v) {
+            alreadyHeld = true;
+            break;
         }
     }
-    mutexUnlock(&db->atomicallysMutex);
+    if (!alreadyHeld) {
+        atomic_fetch_add(&v->inflightCount, 1);
+        atomicallyVersionRetain(v);
+        if (match->heldNextCount == match->heldNextCap) {
+            match->heldNextCap = match->heldNextCap == 0 ? 4 : match->heldNextCap * 2;
+            match->heldNextVersions = realloc(match->heldNextVersions,
+                                              sizeof(AtomicallyVersion*) * match->heldNextCap);
+        }
+        match->heldNextVersions[match->heldNextCount++] = v;
+    }
+    pthread_mutex_unlock(&match->childStatementsMutex);
+
+    VersionMap* ret = versionMapSingleton(v);
+    atomicallyVersionRelease(v);
+    return ret;
 }
 
-bool dbAtomicallyVersionHasConverged(AtomicallyVersion* atomicallyVersion) {
-    return atomicallyVersion->hasConverged;
-}
 int dbAtomicallyVersionInflightCount(AtomicallyVersion* atomicallyVersion) {
-    /* printf("%p -- inflight count %d\n", atomicallyVersion, atomicallyVersion->inflightCount); */
-    return atomicallyVersion->inflightCount;
+    return atomic_load(&atomicallyVersion->inflightCount);
 }
 int dbAtomicallyVersionNumber(AtomicallyVersion* atomicallyVersion) {
-    return atomicallyVersion->number;
+    return atomicallyVersion->version;
 }
 const char* dbAtomicallyVersionKey(AtomicallyVersion* atomicallyVersion) {
     return atomicallyVersion->atomically->key;
 }
-void dbInflightIncr(Statement* stmt) {
-    if (stmt == NULL) return;
-    for (int i = 0; i < stmt->atomicallyVersionsCount; i++) {
-        dbAtomicallyVersionInflightIncr(stmt->atomicallyVersions[i]);
-    }
+Atomically* dbAtomicallyVersionAtomically(AtomicallyVersion* atomicallyVersion) {
+    return atomicallyVersion->atomically;
 }
-void dbInflightDecr(Db* db, Statement* stmt) {
-    if (stmt == NULL) return;
-    for (int i = 0; i < stmt->atomicallyVersionsCount; i++) {
-        dbAtomicallyVersionInflightDecr(db, stmt->atomicallyVersions[i]);
-    }
+int dbAtomicallyLatestConverged(Atomically* atomically) {
+    return atomic_load(&atomically->latestConvergedNumber);
 }
-void dbAtomicallyVersionInflightIncr(AtomicallyVersion* atomicallyVersion) {
-    atomicallyVersion->inflightCount++;
-    /* printf("dbAtomicallyVersionInflightIncr %p -> %d\n", */
-    /*        atomicallyVersion, */
-    /*        atomicallyVersion->inflightCount); */
-}
-void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* atomicallyVersion) {
-    if (--atomicallyVersion->inflightCount == 0 && !atomic_exchange(&atomicallyVersion->hasConverged, true)) {
-        Atomically* atomically = atomicallyVersion->atomically;
-        atomic_store(&atomically->latestConvergedNumber, atomicallyVersion->number);
-        dbAtomicallyReapAllVersions(db, atomically, atomicallyVersion, 0);
+bool dbAtomicallyHasPending(Db* db, const char* key) {
+    mutexLock(&db->atomicallysMutex);
+    Atomically* atomically = NULL;
+    size_t cap = sizeof(db->atomicallys) / sizeof(db->atomicallys[0]);
+    for (size_t i = 0; i < cap; i++) {
+        if (db->atomicallys[i].key != NULL &&
+            strcmp(db->atomicallys[i].key, key) == 0) {
+            atomically = &db->atomicallys[i];
+            break;
+        }
     }
-    /* printf("dbAtomicallyVersionInflightDecr %p -> %d\n", */
-    /*        atomicallyVersion, */
-    /*        atomicallyVersion->inflightCount); */
+    mutexUnlock(&db->atomicallysMutex);
+    if (atomically == NULL) { return false; }
+    int nextVer = atomic_load(&atomically->nextVersion);
+    int latestConv = atomic_load(&atomically->latestConvergedNumber);
+    return nextVer > latestConv + 1;
 }
 
-// parentMatch is allowed to be NULL (meaning that no parent match is
-// specified; the statement impulse comes directly from Assert! or
-// Hold!). If parentMatch is not NULL, then you need to have
-// (obviously) acquired the match _and_ to be holding its
-// childStatementsMutex when you call this function.
-static bool tryReuseStatement(Db* db, Statement* stmt, Match* parentMatch) {
-    if (parentMatch != NULL) {
-        // TODO: Update the sourceFileName and sourceLineNumber of the
-        // stmt to reflect this new parent? (this isn't quite correct
-        // either but better than nothing)
+static void dbAtomicallyVersionInflightIncr(AtomicallyVersion* atomicallyVersion) {
+    atomic_fetch_add(&atomicallyVersion->inflightCount, 1);
+}
 
-        if (!statementTryIncrParentCount(stmt)) {
-            // We still want to insert/reuse the statement, but this
-            // one is on the way out, so tell the caller to retry.
-            return false;
+static void dbAtomicallyVersionInflightDecr(Db* db, AtomicallyVersion* atomicallyVersion) {
+    int prev = atomic_fetch_sub(&atomicallyVersion->inflightCount, 1);
+    assert(prev > 0);
+    if (prev == 1) {
+        dbTryConverge(db, atomicallyVersion->atomically);
+    }
+}
+
+static StatementRef* snapshotStatementEdges(const ListOfEdgeTo* list, int* outCount) {
+    if (list == NULL || list->nEdges == 0) {
+        *outCount = 0;
+        return NULL;
+    }
+    int n = (int)list->nEdges;
+    StatementRef* refs = malloc(sizeof(StatementRef) * n);
+    for (int i = 0; i < n; i++) {
+        refs[i] = (StatementRef) { .val = list->edges[i] };
+    }
+    *outCount = n;
+    return refs;
+}
+
+static void dbReapVersion(Db* db, AtomicallyVersion* oldVer) {
+    // 1. Reap StatementDetails mentioning oldVer.
+    if (oldVer->statements != NULL) {
+        for (size_t i = 0; i < oldVer->statements->nEdges; i++) {
+            StatementRef sRef = { .val = oldVer->statements->edges[i] };
+            Statement* stmt = statementAcquire(db, sRef);
+            if (stmt != NULL) {
+                statementRemoveDetailsForVersion(db, stmt, oldVer);
+                statementRelease(db, stmt);
+            }
+        }
+    }
+
+    // 2. Reap Match vmaps mentioning oldVer.
+    if (oldVer->matches != NULL) {
+        for (size_t i = 0; i < oldVer->matches->nEdges; i++) {
+            MatchRef mRef = { .val = oldVer->matches->edges[i] };
+            Match* m = matchAcquire(db, mRef);
+            if (m == NULL) { continue; }
+
+            bool shouldRemove = false;
+            pthread_mutex_lock(&m->childStatementsMutex);
+            ListOfEdgeTo* cs = atomic_load_explicit(&m->childStatements, memory_order_relaxed);
+            if (cs != NULL && cs != CHILD_STATEMENTS_REMOVING) {
+                int writeIdx = 0;
+                for (int j = 0; j < m->vmapsLen; j++) {
+                    if (versionMapContainsVersion(m->vmaps[j], oldVer)) {
+                        versionMapDropRef(m->vmaps[j]);
+                    } else {
+                        m->vmaps[writeIdx++] = m->vmaps[j];
+                    }
+                }
+                m->vmapsLen = writeIdx;
+
+                if (atomic_load(&m->isCompleted) &&
+                    m->vmapsLen == 0 &&
+                    m->pendingPinsLen == 0) {
+                    shouldRemove = true;
+                }
+            }
+            pthread_mutex_unlock(&m->childStatementsMutex);
+
+            if (shouldRemove) {
+                matchRemoveSelf(db, m);
+            }
+            matchRelease(db, m);
+        }
+    }
+}
+
+static void dbTryConverge(Db* db, Atomically* atomically) {
+    while (true) {
+        pthread_mutex_lock(&atomically->mutex);
+        int nextVer = atomic_load(&atomically->latestConvergedNumber) + 1;
+        AtomicallyVersion* v = atomicallyFindVersionLocked(atomically, nextVer);
+        if (v == NULL ||
+            v->hasConverged ||
+            !(v->isInit || v->isNext) ||
+            atomic_load(&v->inflightCount) != 0) {
+            pthread_mutex_unlock(&atomically->mutex);
+            return;
         }
 
-        matchAddChildStatement(db, parentMatch, statementRef(db, stmt));
-        return true;
-    }
+        // Advance latestConvergedNumber!
+        v->hasConverged = true;
+        atomic_store(&atomically->latestConvergedNumber, nextVer);
 
-    if (!statementTryIncrParentCount(stmt)) {
-        return false;
-    } else {
-        return true;
+        // Hold a temporary barrier inflightCount on nextVer + 1 so nextVer + 1
+        // cannot converge before When -converged discovery & lookahead wakeup finish.
+        AtomicallyVersion* barrierVer = atomicallyGetOrCreateVersionLocked(atomically, nextVer + 1);
+        atomicallyVersionRetain(barrierVer);
+        atomic_fetch_add(&barrierVer->inflightCount, 1);
+
+        // Snapshot statements in `v` for When -converged discovery.
+        atomicallyVersionRetain(v);
+        int nConvStmts = 0;
+        StatementRef* convStmts = snapshotStatementEdges(v->statements, &nConvStmts);
+
+        // Snapshot statements in `nextVer + ATOMICALLY_MAX_LOOKAHEAD` for lookahead wakeup.
+        AtomicallyVersion* wakeVer = atomicallyFindVersionLocked(atomically, nextVer + ATOMICALLY_MAX_LOOKAHEAD);
+        int nWakeStmts = 0;
+        StatementRef* wakeStmts = NULL;
+        if (wakeVer != NULL) {
+            atomicallyVersionRetain(wakeVer);
+            wakeStmts = snapshotStatementEdges(wakeVer->statements, &nWakeStmts);
+        }
+
+        // Collect all superseded versions (< nextVer) to reap.
+        int reapCap = 8;
+        int nToReap = 0;
+        AtomicallyVersion** toReap = malloc(sizeof(AtomicallyVersion*) * reapCap);
+        AtomicallyVersionList** pp = &atomically->allVersions;
+        while (*pp != NULL) {
+            AtomicallyVersion* cand = (*pp)->version;
+            if (cand->version < nextVer && !cand->reaped) {
+                cand->reaped = true;
+                if (nToReap == reapCap) {
+                    reapCap *= 2;
+                    toReap = realloc(toReap, sizeof(AtomicallyVersion*) * reapCap);
+                }
+                toReap[nToReap++] = cand; // transfers allVersions ref to toReap
+                AtomicallyVersionList* deadNode = *pp;
+                *pp = deadNode->next;
+                free(deadNode);
+            } else {
+                pp = &(*pp)->next;
+            }
+        }
+
+        pthread_mutex_unlock(&atomically->mutex);
+
+        // 1. Reap superseded versions (< nextVer) first so completed
+        //    When -converged matches from older versions are cleaned up before
+        //    spawning When -converged matches for `nextVer` (important when
+        //    the same clause is carried forward into `nextVer`).
+        for (int i = 0; i < nToReap; i++) {
+            dbReapVersion(db, toReap[i]);
+            atomicallyVersionRelease(toReap[i]);
+        }
+        free(toReap);
+
+        // 2. Discover & spawn When -converged matches for `v`.
+        if (db->onConverged != NULL && nConvStmts > 0) {
+            db->onConverged(convStmts, nConvStmts, v);
+        }
+        free(convStmts);
+        atomicallyVersionRelease(v);
+
+        // 3. Wake lookahead-deferred statements in `wakeVer`.
+        if (wakeVer != NULL) {
+            if (db->onLookaheadWake != NULL && nWakeStmts > 0) {
+                db->onLookaheadWake(wakeStmts, nWakeStmts, wakeVer);
+            }
+            free(wakeStmts);
+            atomicallyVersionRelease(wakeVer);
+        }
+
+        // 4. Release the barrier on nextVer + 1. If its inflightCount drops to 0,
+        //    loop around to check whether nextVer + 1 is now ready to converge!
+        int prevInflight = atomic_fetch_sub(&barrierVer->inflightCount, 1);
+        assert(prevInflight > 0);
+        atomicallyVersionRelease(barrierVer);
+        if (prevInflight != 1) {
+            return;
+        }
     }
 }
 
-// Inserts a new statement with clause `clause` & returns an acquired
-// pointer to that newly created statement & sets
-// outReusedStatementRef to a null ref, UNLESS:
-// 
-//   - a statement is already present with that clause, in which case
-//     we increment that statement's parent count & return a null ref
-//     & set outReusedStatementRef to the already-present statement
-//
-//   - parentMatchRef has been invalidated, or its parentMatch has
-//     childStatements invalidated, in which case we do nothing &
-//     return a null ref & set outReusedStatementRef to a null ref
-//     (because the whole situation has been invalidated)
-// 
-// (both of these mean that the caller shouldn't trigger a reaction,
-// since no new statement is being created).
-//
-// Takes ownership of `clause` (i.e., you can't touch clause at the
-// caller after calling this!).
+////////////////////////////////////////////////////////////
+// Statement Insertion / Reuse:
+////////////////////////////////////////////////////////////
+
 Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
-                                    long keepMs, AtomicallyVersion* const* atomicallyVersions,
-                                    int atomicallyVersionsCount,
+                                    long keepMs, VersionMap* vmap,
+                                    bool isNonAtomicChild,
                                     const char* sourceFileName, int sourceLineNumber,
-                                    MatchRef parentMatchRef, Destructor* destructor, Match* inheritDestructorsFromMatch,
+                                    MatchRef parentMatchRef, Destructor* destructor,
+                                    Match* inheritDestructorsFromMatch,
                                     StatementRef* outReusedStatementRef) {
 #define setReusedStatementRef(_ref) \
     if (outReusedStatementRef != NULL) { \
@@ -1406,14 +2190,11 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
 
     Match* parentMatch = NULL;
     if (!matchRefIsNull(parentMatchRef)) {
-        // Need to set up parent match.
         parentMatch = matchAcquire(db, parentMatchRef);
         if (parentMatch == NULL) {
             setReusedStatementRef(STATEMENT_REF_NULL);
-
-            /* fprintf(stderr, "parentMatch == NULL; aborted Say (%s)\n", clauseToString(clause)); */
             clauseFree(clause);
-            return NULL; // Abort!
+            return NULL;
         }
 
         pthread_mutex_lock(&parentMatch->childStatementsMutex);
@@ -1421,62 +2202,22 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
         if (cs == NULL || cs == CHILD_STATEMENTS_REMOVING) {
             pthread_mutex_unlock(&parentMatch->childStatementsMutex);
             matchRelease(db, parentMatch);
-
             setReusedStatementRef(STATEMENT_REF_NULL);
-
-            /* fprintf(stderr, "parentMatch->childStatements == NULL (%p); aborted Say (%s)\n", */
-            /*         parentMatch, */
-            /*         clauseToString(clause)); */
             clauseFree(clause);
-            return NULL; // Abort!
+            return NULL;
         }
-
-        // Given that we have a parent match, if we've reached this
-        // point, we now have a guarantee that the parentMatch is
-        // acquired and we hold its childStatementsMutex and can add
-        // to its childStatements list.
     }
 
-    // We'll provisionally create a new statement to add.
-    // 
-    // Also transfers ownership of `clause` to the DB.
-    StatementRef ref = statementNew(db, clause,
-                                    keepMs, atomicallyVersions, atomicallyVersionsCount,
-                                    sourceFileName, sourceLineNumber);
+    // Hold 1 inflightCount on vmap across insertion + reaction discovery so
+    // no version in vmap can converge before all reactions are queued.
+    versionMapInflightIncr(vmap);
 
-    // Inherit destructors BEFORE publishing the statement in the
-    // trie. If you inherit the destructors too late, there's a
-    // possibility that the statement triggers a match immediately
-    // while its destructor set is still empty. Then that whole
-    // descendant subgraph might operate on the data (from the
-    // statement) unsafely without destructor refcounting/protection,
-    // leading to use-after-free risk.
-    Statement* provisional = statementAcquire(db, ref);
-    if (destructor != NULL) {
-        statementAddDestructor(provisional, destructor);
-    }
-    if (parentMatch != NULL) {
-        pthread_mutex_lock(&parentMatch->destructorSetMutex);
-        destructorSetInherit(&provisional->destructorSet,
-                             &parentMatch->destructorSet);
-        pthread_mutex_unlock(&parentMatch->destructorSetMutex);
-    }
-    if (inheritDestructorsFromMatch != NULL && inheritDestructorsFromMatch != parentMatch) {
-        // Holds outlive their producing match, so the producing match
-        // isn't a proper `parentMatch` and gets this separate
-        // `inheritDestructorsFromMatch` parameter, because captured
-        // pointers must retain the same resource ownership as
-        // ordinary child statements, so we still want destructor
-        // inheritance here.
-        pthread_mutex_lock(&inheritDestructorsFromMatch->destructorSetMutex);
-        destructorSetInherit(&provisional->destructorSet,
-                             &inheritDestructorsFromMatch->destructorSet);
-        pthread_mutex_unlock(&inheritDestructorsFromMatch->destructorSetMutex);
-    }
-    statementRelease(db, provisional);
+    // Provisionally create a new Statement (takes ownership of `clause`).
+    StatementRef ref = statementNew(db, clause, keepMs, vmap,
+                                    sourceFileName, sourceLineNumber,
+                                    parentMatchRef, destructor,
+                                    parentMatch, inheritDestructorsFromMatch);
 
-    // Now try to add to the trie: the trieAdd operation will
-    // atomically detect if the clause is already present.
     epochBegin();
     const Trie* oldClauseToStatementRef;
     const Trie* newClauseToStatementRef;
@@ -1488,83 +2229,91 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
                                           clause, ref.val);
 
         if (newClauseToStatementRef == oldClauseToStatementRef) {
-            // The statement is possibly already present in the db --
-            // trieAdd reported that it did not add anything -- so we
-            // should try to reuse the existing statement.
+            // Clause already present in trie; try to reuse existing Statement.
             StatementRef existingRefs[10];
-            int existingRefsCount = 
+            int existingRefsCount =
                 trieLookupLiteral(oldClauseToStatementRef, clause,
                                   (uint64_t*)existingRefs,
                                   sizeof(existingRefs)/sizeof(existingRefs[0]));
             Statement* stmt;
             if (existingRefsCount == 1 && (stmt = statementAcquire(db, existingRefs[0]))) {
-                // This is sort of the expected case. The statement is
-                // indeed already present in the db, and we've been
-                // able to acquire it.
-                //
-                // TODO: Warn if keepMs differs between existing and
-                // newly-proposed statement?
-                if (tryReuseStatement(db, stmt, parentMatch)) {
-                    // TODO: Add the new destructor passed in?
+                bool isNewVmap = false;
+                if (statementAddDetail(db, stmt, parentMatchRef, vmap, keepMs,
+                                       sourceFileName, sourceLineNumber,
+                                       destructor, parentMatch,
+                                       inheritDestructorsFromMatch,
+                                       &isNewVmap)) {
                     if (parentMatch != NULL) {
-                        pthread_mutex_lock(&parentMatch->destructorSetMutex);
-                        pthread_mutex_lock(&stmt->destructorSetMutex);
-                        destructorSetInherit(&stmt->destructorSet,
-                                             &parentMatch->destructorSet);
-                        pthread_mutex_unlock(&stmt->destructorSetMutex);
-                        pthread_mutex_unlock(&parentMatch->destructorSetMutex);
+                        matchAddChildStatement(db, parentMatch, existingRefs[0], isNonAtomicChild);
+                        pthread_mutex_unlock(&parentMatch->childStatementsMutex);
+                        matchRelease(db, parentMatch);
+                        parentMatch = NULL;
+                    }
+
+                    // Trigger reactions if this VersionMap is new on the reused statement!
+                    if (isNewVmap && db->onInsert != NULL) {
+                        db->onInsert(existingRefs[0], vmap, oldClauseToStatementRef);
                     }
 
                     statementRelease(db, stmt);
-
                     epochReset();
                     epochEnd();
 
-                    // Free the new statement `ref` that we created,
-                    // since we won't be using it.
+                    // Destroy unused provisional statement.
                     Statement* newStmt = statementAcquire(db, ref);
+                    pthread_mutex_lock(&newStmt->detailsMutex);
+                    for (int i = 0; i < newStmt->detailsLen; i++) {
+                        statementDetailDestroy(&newStmt->details[i]);
+                    }
+                    newStmt->detailsLen = 0;
                     pthread_mutex_lock(&newStmt->lifecycleMutex);
-                    newStmt->parentCount = 0;
+                    atomic_store(&newStmt->parentCount, 0);
                     newStmt->removing = true;
                     pthread_mutex_unlock(&newStmt->lifecycleMutex);
-                    // statementNew() charged this provisional statement to
-                    // every inherited version. Since reuse means it will never be
-                    // returned to Say(), discharge that inflight obligation
-                    // here before destroying it.
-                    dbInflightDecr(db, newStmt);
+                    pthread_mutex_unlock(&newStmt->detailsMutex);
                     statementRemoveSelf(db, newStmt, false);
                     statementRelease(db, newStmt);
 
-                    if (parentMatch != NULL) { 
-                        pthread_mutex_unlock(&parentMatch->childStatementsMutex);
-
-                        matchRelease(db, parentMatch);
-                    }
-
+                    versionMapInflightDecr(db, vmap);
                     setReusedStatementRef(existingRefs[0]);
                     return NULL;
                 } else {
-                    // Reuse failed, but not for operation-aborting
-                    // reasons -- we just need to actually make the
-                    // new statement, probably.
                     statementRelease(db, stmt);
+                    // Could be because existing stmt is removing OR vmap was concurrently reaped.
+                    if (!versionMapNotSuperseded(vmap)) {
+                        epochReset();
+                        epochEnd();
+                        Statement* newStmt = statementAcquire(db, ref);
+                        pthread_mutex_lock(&newStmt->detailsMutex);
+                        for (int i = 0; i < newStmt->detailsLen; i++) {
+                            statementDetailDestroy(&newStmt->details[i]);
+                        }
+                        newStmt->detailsLen = 0;
+                        pthread_mutex_lock(&newStmt->lifecycleMutex);
+                        atomic_store(&newStmt->parentCount, 0);
+                        newStmt->removing = true;
+                        pthread_mutex_unlock(&newStmt->lifecycleMutex);
+                        pthread_mutex_unlock(&newStmt->detailsMutex);
+                        statementRemoveSelf(db, newStmt, false);
+                        statementRelease(db, newStmt);
+                        if (parentMatch != NULL) {
+                            pthread_mutex_unlock(&parentMatch->childStatementsMutex);
+                            matchRelease(db, parentMatch);
+                        }
+                        versionMapInflightDecr(db, vmap);
+                        setReusedStatementRef(STATEMENT_REF_NULL);
+                        return NULL;
+                    }
                     continue; // Retry.
                 }
-
             } else if (existingRefsCount > 1) {
-                // The database invariant has been violated.
                 fprintf(stderr, "dbInsertOrReuseStatement: FATAL: "
                         "More than 1 statement with same clause.\n");
                 exit(1);
             } else {
-                // Something changed and now that duplicate statement
-                // is gone (existingRefsCount == 0 or acquire
-                // failed). Let's start over and try to add again.
                 continue;
             }
         }
-
-        // Note: continue statements from reuse logic above jump here
     } while (newClauseToStatementRef == oldClauseToStatementRef ||
              !atomic_compare_exchange_weak(&db->clauseToStatementRef,
                                            &oldClauseToStatementRef,
@@ -1573,21 +2322,41 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
     Statement* newStmt = statementAcquire(db, ref);
     assert(newStmt != NULL);
 
-    // OK, we've made a new statement. trieAdd added the statement to
-    // the db and we committed the new db.
-    if (parentMatch != NULL) {
-        matchAddChildStatement(db, parentMatch, ref);
+    // Register statement with vmap's AtomicallyVersions BEFORE onInsert so
+    // concurrent Converge/Reap/LookaheadWake sees it.
+    bool registered = dbRegisterStatementForVersionMap(db, ref, vmap);
 
+    if (parentMatch != NULL) {
+        if (registered) {
+            matchAddChildStatement(db, parentMatch, ref, isNonAtomicChild);
+        }
         pthread_mutex_unlock(&parentMatch->childStatementsMutex);
         matchRelease(db, parentMatch);
+    }
+
+    if (!registered) {
+        // Version was concurrently reaped before registration; immediately remove.
+        epochEnd();
+        pthread_mutex_lock(&newStmt->detailsMutex);
+        for (int i = 0; i < newStmt->detailsLen; i++) {
+            statementDetailDestroy(&newStmt->details[i]);
+        }
+        newStmt->detailsLen = 0;
+        statementMaybeTriggerRemovalUnlock(db, newStmt, 0, NULL, true);
+        statementRelease(db, newStmt);
+        versionMapInflightDecr(db, vmap);
+        setReusedStatementRef(STATEMENT_REF_NULL);
+        return NULL;
     }
 
     // Still inside the epoch, so oldClauseToStatementRef remains valid
     // and immutable for reaction discovery.
     if (db->onInsert != NULL) {
-        db->onInsert(ref, oldClauseToStatementRef);
+        db->onInsert(ref, vmap, oldClauseToStatementRef);
     }
     epochEnd();
+
+    versionMapInflightDecr(db, vmap);
 
     setReusedStatementRef(STATEMENT_REF_NULL);
     return newStmt;
@@ -1595,248 +2364,259 @@ Statement* dbInsertOrReuseStatement(Db* db, Clause* clause,
 #undef setReusedStatementRef
 }
 
-Match* dbInsertMatch(Db* db, int nParents, StatementRef parents[],
-                     Atomically* freshAtomically,
-                     int workerThreadIndex) {
-    MatchRef ref = matchNew(db, workerThreadIndex);
-    Match* match = matchAcquire(db, ref);
-    assert(match != NULL);
+////////////////////////////////////////////////////////////
+// Match Spawning & Pinning:
+////////////////////////////////////////////////////////////
 
-    // All parents need to be valid and need to have locked
-    // childMatches before we insert the match. Otherwise, abort.
+static bool matchMatchesParents(const Match* m, int nParents, const StatementRef parents[]) {
+    if (m->nParents != nParents) { return false; }
+    for (int i = 0; i < nParents; i++) {
+        if (m->parents[i].val != parents[i].val) { return false; }
+    }
+    return true;
+}
+
+Match* dbInsertOrPinMatch(Db* db, int nParents, StatementRef parents[],
+                          VersionMap* vmap, VersionMap* inflightVmap,
+                          WhenKind whenKind, int workerThreadIndex,
+                          bool* outDidPin) {
+    assert(nParents >= 1 && nParents <= 2);
+    if (outDidPin) { *outDidPin = false; }
+
+    // Superseded check before acquiring parent locks.
+    if (whenKind == WHEN_CONVERGED) {
+        if (!versionMapIsCurrent(vmap)) {
+            return NULL;
+        }
+    } else {
+        if (!versionMapNotSuperseded(vmap)) {
+            return NULL;
+        }
+    }
+
+    // Acquire parent statements and lock their childMatchesMutex in canonical
+    // pointer order (deduplicating if parents[0] == parents[1]) to avoid deadlocks.
+    Statement* parentStatements[2] = { NULL, NULL };
+    Statement* lockedStmts[2] = { NULL, NULL };
+    int nLocked = 0;
     bool failed = false;
 
-    Statement* parentStatements[nParents];
-    memset(parentStatements, 0, sizeof(parentStatements));
     for (int i = 0; i < nParents; i++) {
         parentStatements[i] = statementAcquire(db, parents[i]);
         if (parentStatements[i] == NULL) {
-            failed = true; goto done;
-        }
-
-        pthread_mutex_lock(&parentStatements[i]->childMatchesMutex);
-        if (parentStatements[i]->childMatches == NULL) {
-            failed = true; goto done;
+            failed = true;
+            goto cleanup_locks;
         }
     }
 
-    // We have now acquired all parent statements and are holding
-    // their childMatchesMutexes, and none have childMatches == NULL.
+    if (nParents == 1 || parentStatements[0] == parentStatements[1]) {
+        lockedStmts[nLocked++] = parentStatements[0];
+    } else if (parentStatements[0] < parentStatements[1]) {
+        lockedStmts[0] = parentStatements[0];
+        lockedStmts[1] = parentStatements[1];
+        nLocked = 2;
+    } else {
+        lockedStmts[0] = parentStatements[1];
+        lockedStmts[1] = parentStatements[0];
+        nLocked = 2;
+    }
 
-    // Establish ownership before a parent can remove this match. The
-    // caller resolved the Atomically already, so we don't take
-    // atomicallysMutex here -- we need to keep lock ordering
-    // consistent, and the timeout reaper takes atomicallysMutex
-    // before taking childMatchesMutexes.
-    int capacity = freshAtomically != NULL ? 1 : 0;
-    if (freshAtomically == NULL) {
-        for (int i = 0; i < nParents; i++) {
-            capacity += parentStatements[i]->atomicallyVersionsCount;
+    for (int i = 0; i < nLocked; i++) {
+        pthread_mutex_lock(&lockedStmts[i]->childMatchesMutex);
+        if (lockedStmts[i]->childMatches == NULL) {
+            failed = true;
+            goto cleanup_locks;
         }
     }
-    AtomicallyVersion** versions = capacity == 0 ? NULL :
-        malloc(sizeof(AtomicallyVersion*) * capacity);
-    int count = 0;
-    if (freshAtomically == NULL) {
-        for (int i = 0; i < nParents; i++) {
-            Statement* parent = parentStatements[i];
-            for (int j = 0; j < parent->atomicallyVersionsCount; j++) {
-                AtomicallyVersion* version = parent->atomicallyVersions[j];
-                bool present = false;
-                for (int k = 0; k < count; k++) {
-                    if (versions[k] == version) { present = true; break; }
-                }
-                if (!present) {
-                    versions[count++] = version;
-                    atomicallyVersionRetain(version);
-                    dbAtomicallyVersionInflightIncr(version);
+
+    // Check if a live Match already exists for (parents[0..nParents-1]) in
+    // parents[0]->childMatches (enforces UniqueLiveMatches).
+    Match* existingMatch = NULL;
+    ListOfEdgeTo* cm = parentStatements[0]->childMatches;
+    for (size_t i = 0; i < cm->nEdges; i++) {
+        MatchRef candRef = { .val = cm->edges[i] };
+        Match* cand = matchAcquire(db, candRef);
+        if (cand == NULL) { continue; }
+        if (matchIsAlive(cand) && matchMatchesParents(cand, nParents, parents)) {
+            existingMatch = cand;
+            break;
+        }
+        matchRelease(db, cand);
+    }
+
+    if (existingMatch != NULL) {
+        if (whenKind == WHEN_CONVERGED) {
+            // Converged matches do not pin; UniqueLiveMatches forbids duplicate.
+            matchRelease(db, existingMatch);
+            failed = true;
+            goto cleanup_locks;
+        }
+
+        // PinOrQueueMatch!
+        pthread_mutex_lock(&existingMatch->childStatementsMutex);
+        ListOfEdgeTo* cs = atomic_load_explicit(&existingMatch->childStatements, memory_order_relaxed);
+        if (cs == NULL || cs == CHILD_STATEMENTS_REMOVING) {
+            // Existing match is dying; abort (or treat as failed).
+            pthread_mutex_unlock(&existingMatch->childStatementsMutex);
+            matchRelease(db, existingMatch);
+            failed = true;
+            goto cleanup_locks;
+        }
+
+        if (matchHasVmapLocked(existingMatch, vmap) ||
+            matchHasPendingPinLocked(existingMatch, vmap)) {
+            // Already pinned or queued with this VersionMap -> no-op!
+            pthread_mutex_unlock(&existingMatch->childStatementsMutex);
+            matchRelease(db, existingMatch);
+            failed = true; // Caller will release inflightVmap.
+            goto cleanup_locks;
+        }
+
+        if (atomic_load(&existingMatch->isCompleted)) {
+            // Body finished: pin immediately and snapshot atomic child statements
+            // to propagate outside locks!
+            MatchRef existingRef = matchRef(db, existingMatch);
+            if (!dbRegisterMatchForVersionMap(db, existingRef, vmap)) {
+                pthread_mutex_unlock(&existingMatch->childStatementsMutex);
+                matchRelease(db, existingMatch);
+                failed = true;
+                goto cleanup_locks;
+            }
+            matchAppendVmapLocked(existingMatch, vmap);
+
+            int nAtomicChildren = 0;
+            StatementRef* atomicChildren = NULL;
+            if (existingMatch->whenKind == WHEN_NORMAL &&
+                existingMatch->atomicChildStatements != NULL &&
+                existingMatch->atomicChildStatements->nEdges > 0) {
+                nAtomicChildren = (int)existingMatch->atomicChildStatements->nEdges;
+                atomicChildren = malloc(sizeof(StatementRef) * nAtomicChildren);
+                for (int i = 0; i < nAtomicChildren; i++) {
+                    atomicChildren[i] = (StatementRef) { .val = existingMatch->atomicChildStatements->edges[i] };
                 }
             }
+
+            pthread_mutex_unlock(&existingMatch->childStatementsMutex);
+
+            // Unlock parents before propagating to children!
+            for (int i = nLocked - 1; i >= 0; i--) {
+                pthread_mutex_unlock(&lockedStmts[i]->childMatchesMutex);
+            }
+            for (int i = 0; i < nParents; i++) {
+                statementRelease(db, parentStatements[i]);
+            }
+
+            // Propagate pinVmap while still holding inflightVmap!
+            matchPropagatePin(db, existingMatch, vmap, atomicChildren, nAtomicChildren);
+            free(atomicChildren);
+            matchRelease(db, existingMatch);
+
+            // Now discharge inflightVmap!
+            versionMapInflightDecr(db, inflightVmap);
+            if (outDidPin) { *outDidPin = true; }
+            return NULL;
+        } else {
+            // Body still running: queue in pendingPins!
+            // pendingPins takes ownership of 1 inflightCount on vmap.
+            // Note: for WHEN_NORMAL, inflightVmap == vmap; for WHEN_NONATOMIC,
+            // inflightVmap is NULL, so increment vmap's inflightCount so DrainPendingPin
+            // can symmetrically decrement it!
+            if (inflightVmap == NULL && vmap != NULL) {
+                versionMapInflightIncr(vmap);
+            }
+            matchAppendPendingPinLocked(existingMatch, vmap);
+            pthread_mutex_unlock(&existingMatch->childStatementsMutex);
+            matchRelease(db, existingMatch);
+
+            for (int i = nLocked - 1; i >= 0; i--) {
+                pthread_mutex_unlock(&lockedStmts[i]->childMatchesMutex);
+            }
+            for (int i = 0; i < nParents; i++) {
+                statementRelease(db, parentStatements[i]);
+            }
+
+            if (outDidPin) { *outDidPin = true; }
+            return NULL;
         }
     }
-    if (freshAtomically != NULL) {
-        versions[count++] = dbFreshAtomicallyVersion(db, freshAtomically, ref);
-    }
-    match->atomicallyVersionsCount = count;
-    match->atomicallyVersions = count == capacity ? versions :
-        realloc(versions, sizeof(AtomicallyVersion*) * count);
 
-    // Now we can do the actual insertion.
-    for (int i = 0; i < nParents; i++) {
-        statementAddChildMatch(db, parentStatements[i], ref);
+    // No existing live Match -> SpawnNewMatch!
+    VersionMap* bodyVmap = (whenKind == WHEN_NONATOMIC) ? NULL : vmap;
+    MatchRef ref = matchNew(db, workerThreadIndex, whenKind,
+                            nParents, parents, bodyVmap, inflightVmap);
+    Match* match = matchAcquire(db, ref);
+    assert(match != NULL);
 
-        // We should also inherit all destructors from each parent
-        // statement.
-        pthread_mutex_lock(&parentStatements[i]->destructorSetMutex);
-        pthread_mutex_lock(&match->destructorSetMutex);
-        destructorSetInherit(&match->destructorSet,
-                             &parentStatements[i]->destructorSet);
-        pthread_mutex_unlock(&match->destructorSetMutex);
-        pthread_mutex_unlock(&parentStatements[i]->destructorSetMutex);
-    }
-
-done:
-    for (int i = nParents - 1; i >= 0; i--) {
-        if (parentStatements[i] == NULL) {
-            continue;
+    // Register match in vmap's AtomicallyVersions BEFORE attaching to parents.
+    if (!dbRegisterMatchForVersionMap(db, ref, vmap)) {
+        // Version concurrently reaped; undo matchNew (clear inflightVmap so
+        // caller handles decrementing it cleanly).
+        match->inflightVmap = NULL;
+        versionMapDropRef(inflightVmap);
+        for (int i = nLocked - 1; i >= 0; i--) {
+            pthread_mutex_unlock(&lockedStmts[i]->childMatchesMutex);
         }
-        pthread_mutex_unlock(&parentStatements[i]->childMatchesMutex);
-        statementRelease(db, parentStatements[i]);
-    }
-
-    if (failed) {
+        for (int i = 0; i < nParents; i++) {
+            statementRelease(db, parentStatements[i]);
+        }
         matchRemoveSelf(db, match);
         matchRelease(db, match);
         return NULL;
-    } else {
-        return match;
     }
+
+    pthread_mutex_lock(&match->childStatementsMutex);
+    matchAppendVmapLocked(match, vmap);
+    pthread_mutex_unlock(&match->childStatementsMutex);
+
+    // Link match to parent statements and inherit their destructors.
+    for (int i = 0; i < nParents; i++) {
+        if (i == 0 || parentStatements[i] != parentStatements[0]) {
+            statementAddChildMatch(db, parentStatements[i], ref);
+        }
+        matchInheritStatementDestructors(match, parentStatements[i]);
+    }
+
+    for (int i = nLocked - 1; i >= 0; i--) {
+        pthread_mutex_unlock(&lockedStmts[i]->childMatchesMutex);
+    }
+    for (int i = 0; i < nParents; i++) {
+        statementRelease(db, parentStatements[i]);
+    }
+
+    return match;
+
+cleanup_locks:
+    for (int i = nLocked - 1; i >= 0; i--) {
+        if (lockedStmts[i] != NULL) {
+            pthread_mutex_unlock(&lockedStmts[i]->childMatchesMutex);
+        }
+    }
+    for (int i = 0; i < nParents; i++) {
+        if (parentStatements[i] != NULL) {
+            statementRelease(db, parentStatements[i]);
+        }
+    }
+    return NULL;
 }
 
 void dbRetractStatements(Db* db, Clause* pattern) {
     StatementRef results[500];
     size_t maxResults = sizeof(results)/sizeof(results[0]);
 
-    // TODO: Should we accept a StatementRef and enforce that is what
-    // gets removed?
     epochBegin();
     size_t nResults = trieLookup(db->clauseToStatementRef, pattern,
                                  (uint64_t*) results, maxResults);
     epochEnd();
 
     if (nResults == maxResults) {
-        // TODO: Try again with a larger maxResults?
-        fprintf(stderr, "dbQuery: Hit max results\n"); exit(1);
+        fprintf(stderr, "dbRetractStatements: Hit max results\n"); exit(1);
     }
 
     for (size_t i = 0; i < nResults; i++) {
         Statement* stmt = statementAcquire(db, results[i]);
-
-        statementDecrParentCountAndMaybeRemoveSelf(db, stmt);
-        statementRelease(db, stmt);
-    }
-}
-
-// Takes ownership of `clause`.
-Statement* dbHoldStatement(Db* db,
-                           const char* key, double version,
-                           Clause* clause, long keepMs,
-                           const char* sourceFileName, int sourceLineNumber,
-                           Destructor* destructor, Match* inheritDestructorsFromMatch,
-                           StatementRef* outOldStatement) {
-    if (outOldStatement) { *outOldStatement = STATEMENT_REF_NULL; }
-
-    mutexLock(&db->holdsMutex);
-
-    Hold* hold = shgetp_null(db->holds, key);
-    if (hold == NULL) {
-        Hold newHold = { .key = (char*)key, .version = -1, .statement = STATEMENT_REF_NULL };
-        shputs(db->holds, newHold);
-        hold = shgetp_null(db->holds, key);
-    }
-
-    if (version < 0) {
-        version = hold->version + 1;
-    }
-    if (version > hold->version) {
-        StatementRef oldStmt = hold->statement;
-        // TODO: Should we accept a StatementRef and enforce that
-        // is what gets removed?
-        Statement* oldStmtPtr = statementAcquire(db, oldStmt);
-        if (oldStmtPtr && clauseIsEqual(clause, statementClause(oldStmtPtr))) {
-            // A newer snapshot confirming the same value still supersedes
-            // older snapshots that may be waiting to publish a different value.
-            hold->version = version;
-            statementRelease(db, oldStmtPtr);
-            mutexUnlock(&db->holdsMutex);
-            clauseFree(clause);
-            return NULL;
+        if (stmt != NULL) {
+            statementDecrParentCountAndMaybeRemoveSelf(db, stmt);
+            statementRelease(db, stmt);
         }
-
-        Statement* newStmt = NULL;
-        if (clause->nTerms > 0) {
-            hold->version = version;
-
-            StatementRef reusedStatementRef;
-            newStmt = dbInsertOrReuseStatement(db, clause, keepMs, NULL, 0,
-                                               sourceFileName, sourceLineNumber,
-                                               MATCH_REF_NULL, destructor, inheritDestructorsFromMatch,
-                                               &reusedStatementRef);
-            if (newStmt != NULL) {
-                hold->statement = statementRef(db, newStmt);
-            } else if (!statementRefIsNull(reusedStatementRef)) {
-                hold->statement = reusedStatementRef;
-            } else {
-                fprintf(stderr, "dbHoldStatement: ERROR: Ref neither reused nor created\n");
-                exit(1);
-            }
-        } else {
-            clauseFree(clause);
-            shdel(db->holds, key);
-            hold = NULL;
-        }
-
-
-        if (oldStmtPtr) {
-            // We deindex (trieRemove) the old statement immediately,
-            // but we leave it to the caller to actually destroy the
-            // statement itself (and therefore remove all its
-            // children).
-            epochBegin();
-
-            uint64_t results[10]; int resultsCount;
-
-            const Trie* oldClauseToStatementRef;
-            const Trie* newClauseToStatementRef;
-            do {
-                epochReset();
-                oldClauseToStatementRef = db->clauseToStatementRef;
-                newClauseToStatementRef =
-                    trieRemove(db->clauseToStatementRef,
-                               epochAlloc, epochFree,
-                               statementClause(oldStmtPtr),
-                               (uint64_t*) results, sizeof(results)/sizeof(results[0]),
-                               &resultsCount);
-                if (newClauseToStatementRef == oldClauseToStatementRef) {
-                    break;
-                }
-            } while (!atomic_compare_exchange_weak(&db->clauseToStatementRef,
-                                                   &oldClauseToStatementRef,
-                                                   newClauseToStatementRef));
-            epochEnd();
-
-            statementRelease(db, oldStmtPtr);
-        } else if (oldStmt.idx != 0) {
-            fprintf(stderr, "Somehow old statement from Hold (%d:%d) was already removed?\n",
-                    oldStmt.idx, oldStmt.gen);
-        }
-
-        /* assert(nRemoved == 1); */
-        /* assert(results[0] == oldStmt.val); */
-
-        if (outOldStatement) { *outOldStatement = oldStmt; }
-
-        mutexUnlock(&db->holdsMutex);
-        return newStmt;
-    } else {
-        // The new version is older than the version already in the
-        // hold, so we just shouldn't do anything / we shouldn't
-        // install the new statement.
-        mutexUnlock(&db->holdsMutex);
-        clauseFree(clause);
-        return NULL;
     }
-}
-
-bool dbHoldHasQueuedReactions(Db* db, const char* key) {
-    mutexLock(&db->holdsMutex);
-    Hold* hold = shgetp_null(db->holds, key);
-    StatementRef ref = hold != NULL ? hold->statement : STATEMENT_REF_NULL;
-    mutexUnlock(&db->holdsMutex);
-
-    Statement* stmt = statementAcquire(db, ref);
-    if (stmt == NULL) { return false; }
-    bool hasQueued = atomic_load(&stmt->queuedReactions) > 0;
-    statementRelease(db, stmt);
-    return hasQueued;
 }

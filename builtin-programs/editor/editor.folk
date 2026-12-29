@@ -97,8 +97,8 @@ When /editor/ is an editor with /...options/ {
                 set textScale [dict get $geom lineHeight]
             }
         }
-        Hold! -save -key font-options-of:$editor:$program \
-            Claim editor $editor on program $program has font options with scale $textScale
+        Claim -init -save -key font-options-of:$editor:$program \
+            editor $editor on program $program has font options with scale $textScale
     }
 
     # We need the editor's resolved geometry to get its size.
@@ -114,7 +114,7 @@ When /editor/ is an editor with /...options/ {
     # Load in defaults for the editor if it hasn't been initialized
     set results [Query! /somebody/ claims editor $editor has cursor /anything/]
     if {[llength $results] == 0} {
-        Hold! -key editor-state-of:$editor {
+        When -init -key editor-state-of:$editor {
             Claim editor $editor has cursor 0
             Claim editor $editor has max cursor x 0
             Claim editor $editor has viewport position [list 0 0]
@@ -127,7 +127,7 @@ When /editor/ is an editor with /...options/ {
 
     set clipResults [Query! /somebody/ claims editor $editor has clipboard /anything/]
     if {[llength $clipResults] == 0} {
-        Hold! -key clipboard-of:$editor Claim editor $editor has clipboard ""
+        Claim -init -key clipboard-of:$editor editor $editor has clipboard ""
     }
 
     # Load in initial program code (note, this buffer is shared between
@@ -138,8 +138,8 @@ When /editor/ is an editor with /...options/ {
         # Check if the code already exists.
         set results [Query! editor buffer for $program is /anything/]
         if {[llength $results] == 0} {
-            Hold! -save -key buffer-for:$program \
-                Claim editor buffer for $program is $programCode
+            Claim -init -save -key buffer-for:$program \
+                editor buffer for $program is $programCode
         }
     }
 }
@@ -223,13 +223,13 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
                         Control_c {
                             if {$selAnchor ne ""} {
                                 set clipText [$utils getSelectedText $code $selAnchor $cursor]
-                                Hold! -key clipboard-of:$editor Claim editor $editor has clipboard $clipText
+                                Claim -init -key clipboard-of:$editor editor $editor has clipboard $clipText
                             }
                         }
                         Control_x {
                             if {$selAnchor ne ""} {
                                 set clipText [$utils getSelectedText $code $selAnchor $cursor]
-                                Hold! -key clipboard-of:$editor Claim editor $editor has clipboard $clipText
+                                Claim -init -key clipboard-of:$editor editor $editor has clipboard $clipText
                                 set selStart [min $selAnchor $cursor]
                                 set selEnd [max $selAnchor $cursor]
                                 lassign [$utils replaceRange $code $selStart $selEnd ""] code cursor maxCursorX
@@ -278,18 +278,18 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
                             Notify: print program from editor $editor
 
                             # Give the user some feedback
-                            Hold! -key printing-alert:$editor \
-                                Wish $editor is labelled "Printing!"
+                            Wish -init -key printing-alert:$editor \
+                                $editor is labelled "Printing!"
                             sleep 0.25
-                            Hold! -key printing-alert:$editor {}
+                            Wish -init -key printing-alert:$editor {}
                         }
                         Control_underscore {
                             # ctrl and - (zoom out)
                             set textScale [dict get $textOptions scale]
                             set textScale [/ $textScale 1.1]
 
-                            Hold! -save -key font-options-of:$editor:$program \
-                                Claim editor $editor on program $program has font options with scale $textScale
+                            Claim -init -save -key font-options-of:$editor:$program \
+                                editor $editor on program $program has font options with scale $textScale
                         }
                         equal {
                             # Dunno why it registers as equal instead of Control_equal? It works regardless, lol
@@ -297,8 +297,8 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
                             set textScale [dict get $textOptions scale]
                             set textScale [* $textScale 1.1]
 
-                            Hold! -save -key font-options-of:$editor:$program \
-                                Claim editor $editor on program $program has font options with scale $textScale
+                            Claim -init -save -key font-options-of:$editor:$program \
+                                editor $editor on program $program has font options with scale $textScale
                         }
                     }
                 }
@@ -340,17 +340,17 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
                 set lastEditType ""
 
                 # remove the edited code to restore the program to its original code
-                Hold! -on builtin-programs/programs.folk -key new-code-for:$program {}
+                Wish -init -on builtin-programs/programs.folk -key new-code-for:$program {}
                 file delete "$programDir/[regsub {\.folk$} $program {}].folk.edited"
 
-                Hold! -save -key buffer-for:$program {
+                When -init -save -key buffer-for:$program {
                     When $program has program code /originalCode/ {
                         Claim editor buffer for $program is $originalCode
                     }
                 }
             } else {
-                Hold! -save -key buffer-for:$program \
-                    Claim editor buffer for $program is $code
+                Claim -init -save -key buffer-for:$program \
+                    editor buffer for $program is $code
             }
 
             lassign [$utils cursorToXy $code $cursor] cursorX cursorY
@@ -367,7 +367,7 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
                 set vpY $($cursorY - $vpHeight + 1)
             }
 
-            Hold! -keep 12ms -key editor-state-of:$editor {
+            When -init -keep 12ms -key editor-state-of:$editor {
                 Claim editor $editor has viewport position [list $vpX $vpY]
                 Claim editor $editor has cursor $cursor
                 Claim editor $editor has max cursor x $maxCursorX
@@ -383,8 +383,8 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
 Subscribe: save code on editor /editor/ {
     ForEach! editor $editor has selected program /program/ &\
              editor buffer for /program/ is /programCode/ {
-        Hold! -on builtin-programs/programs.folk -key new-code-for:$program \
-            Wish program $program is replaced with \
+        Wish -init -on builtin-programs/programs.folk -key new-code-for:$program \
+            program $program is replaced with \
             code $programCode editedTime [clock seconds]
 
         set programBase [regsub {\.folk$} $program ""]
@@ -395,10 +395,10 @@ Subscribe: save code on editor /editor/ {
         close $fp
 
         # Give the user some feedback
-        Hold! -key saved-alert:$editor \
-            Wish $editor is labelled "Saved!"
+        Wish -init -key saved-alert:$editor \
+            $editor is labelled "Saved!"
         sleep 0.25
-        Hold! -key saved-alert:$editor {}
+        Wish -init -key saved-alert:$editor {}
     }
 }
 

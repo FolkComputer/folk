@@ -74,13 +74,13 @@ When {
 }
 
 Assert! when /__this/ has program code /__programCode/ {
-    SayWithSource $__this 1 0 {} {} \
+    SayWithSource $__this 1 0 nonatomic {} {} \
         when $__programCode with environment [list [list this $__this]]
 } with environment {}
 local proc LoadProgram! {programFilename} {
     set fp [open $programFilename r]
-    Hold! -keep 100ms -on boot.folk -key [list $programFilename code] \
-        Claim $programFilename has program code [read $fp]
+    Claim -init -keep 100ms -on boot.folk -key [list $programFilename code] \
+        $programFilename has program code [read $fp]
     close $fp
 }
 

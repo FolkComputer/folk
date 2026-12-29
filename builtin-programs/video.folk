@@ -61,8 +61,8 @@ When /someone/ wishes /p/ plays video /path/ with /...options/ {
     if {[dict size $options] == 0} { set options {position {0 0}} }
     # Atomically, so that the previous frame stays up until the next
     # one has been loaded onto the GPU.
-    When -atomically $p has video $path frame /im/ {
-        Wish $p displays image $im with {*}$options
+    When $p has video $path frame /im/ {
+        Wish -init -key [list video-display $p $path] -keep 100ms $p displays image $im with {*}$options
     }
 }
 
@@ -361,11 +361,11 @@ When the image library is /imageLib/ {
         # A different worker receives seeks. Distinguish repeated seeks
         # to the same time, and clear any stale one on the next match.
         set seekKey [list video-seek $p $path]
-        Hold! -key $seekKey {}
+        Claim -init -key $seekKey {}
         Subscribe: seek video on $p to /t/ {
-            Hold! -key $seekKey -- Claim $p has video $path seek $t at [clock microseconds]
+            Claim -init -key $seekKey -- $p has video $path seek $t at [clock microseconds]
         }
-        On unmatch { Hold! -key $seekKey {} }
+        On unmatch { Claim -init -key $seekKey {} }
         Claim $p has video $path duration $duration
 
         set frameKey [list video $p $path]
@@ -424,7 +424,7 @@ When the image library is /imageLib/ {
                 }
                 if {[dict get $im width] == 0} { continue }
 
-                Hold! -key $frameKey Claim $p has video $path frame $im \
+                Claim -init -key $frameKey $p has video $path frame $im \
                     -destructor [list $imageLib imageFree $im]
                 if {$stream ne {}} {
                     $audioLib audioStreamWrite $stream [$videoLib videoTakeSound $video]
@@ -440,7 +440,7 @@ When the image library is /imageLib/ {
         } finally {
             if {$video ne {}} { $videoLib videoClose $video }
             if {$stream ne {}} { $audioLib audioStreamClose $stream }
-            Hold! -key $frameKey {}
+            Claim -init -key $frameKey {}
         }
     }
 }

@@ -14,7 +14,7 @@ if {![file exists vendor/wslay/Makefile]} {
         >@stdout 2>@stderr
 }
 puts "web: Building libwslay..."
-exec make -C vendor/wslay >@stdout 2>@stderr
+exec make -C vendor/wslay/lib >@stdout 2>@stderr
 puts "web: libwslay built."
 
 source "lib/ws.tcl"

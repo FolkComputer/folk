@@ -10,8 +10,8 @@
 
 package require linalg
 
-Hold! -key {calibration poses max} \
-    Claim the calibration poses max is 10
+Claim -init -key {calibration poses max} \
+    the calibration poses max is 10
 
 # Save and clear setup's detection hold until the calibration request ends.
 When the db library is /dbLib/ &\
@@ -27,9 +27,9 @@ When the db library is /dbLib/ &\
             break
         }
     }
-    Hold! -on $setup -key $detectTagsKey {}
+    Say -init -on $setup -key $detectTagsKey {}
     On unmatch {
-        Hold! -on $setup -key $detectTagsKey -- {*}$savedDetectTagsClause
+        Say -init -on $setup -key $detectTagsKey -- {*}$savedDetectTagsClause
     }
 }
 
@@ -53,7 +53,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
 
     set fixupCalibration [QueryOne! the calibration fixup for camera $camera to display $display uses /./ -default {}]
     set calibrationId [clock microseconds]
-    Hold! -key collection-complete {}
+    Claim -init -on $this -key collection-complete {}
 
     # VERY IMPORTANT: disable autofocus forever.
     catch { exec v4l2-ctl --device=$camera --set-ctrl=focus_automatic_continuous=0 }
@@ -92,21 +92,21 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     # projector plane) and `tags` (tag ID => dictionary of tag
     # detection info from camera and AprilTag detector) and
     # `displayResolution` and `cameraResolution` and `tagsSize`.
-    Hold! -key last-seen-poses \
-        Claim the calibration last-seen poses are [list]
-    On unmatch { Hold! -key last-seen-poses {} }
+    Claim -init -key last-seen-poses \
+        the calibration last-seen poses are [list]
+    On unmatch { Claim -init -key last-seen-poses {} }
     set SEEN_POSES_MAX 3
 
     # Backward compatibility: clear legacy poses so old and scoped counts
     # cannot coexist and double the projected labels.
-    Hold! -save -on calibration -key poses {}
+    Claim -init -save -on calibration -key poses {}
     # The poses to use for actual calibration at the end. We'll want
     # at least 10 poses to do ultimate calibration+refinement.
-    Hold! -on calibration -key [list poses $camera $display] \
-        Claim the calibration poses from camera $camera to display $display are [list]
+    Claim -init -on calibration -key [list poses $camera $display] \
+        the calibration poses from camera $camera to display $display are [list]
 
-    Hold! -key cycle-time \
-        Claim the calibration cycle time is 0
+    Claim -init -key cycle-time \
+        the calibration cycle time is 0
 
     # Project calibration tags based on the current model-to-display
     # homography (which gets dynamically updated as you move the board
@@ -149,7 +149,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
             {0 $printedSideLengthM $xOffset [expr {$tagSideLengthPixels + $yOffset}]}
             {0 0 $xOffset $yOffset}
         }]]
-        Hold! -key H_modelToDisplay {
+        When -init -key H_modelToDisplay {
             # Default model and version: nothing rotated.
             Claim the calibration model-to-display homography is $H_modelToDisplay with \
                 model $baseModel version -1 \
@@ -161,7 +161,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     HoldDefaultModel! 1.0
 
     On unmatch {
-        Hold! -key H_modelToDisplay {}
+        Claim -init -key H_modelToDisplay {}
     }
 
     When the calibration poses max is /calibrationPosesMax/ &\
@@ -213,7 +213,7 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         if {$fixupCalibration ne {} && $version == -1} {
             Require! the calibration fixup initial homography maker is /makeInitialHomography/
             set H [{*}$makeInitialHomography $model $printedTags $fixupCalibration $cameraWidth $cameraHeight $displayWidth $displayHeight]
-            Hold! -key H_modelToDisplay Claim the calibration model-to-display homography is $H with \
+            Claim -init -key H_modelToDisplay the calibration model-to-display homography is $H with \
                 model [$modelLib updateModelVersion $baseModel 0] version 0 \
                 frameTimestamp $frameTimestamp modelTimestamp [expr {[clock milliseconds] / 1000.0}]
             return
@@ -317,15 +317,14 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
             }
         }
 
-        Hold! -key H_modelToDisplay \
-            -version $nextModelFrameTimestamp \
-            Claim the calibration model-to-display homography \
+        Claim -init -key H_modelToDisplay \
+            the calibration model-to-display homography \
             is $nextH_modelToDisplay with \
             model $nextModel version $nextVersion \
             frameTimestamp $nextModelFrameTimestamp \
             modelTimestamp $nextModelTimestamp
-        Hold! -key cycle-time \
-            Claim the calibration cycle time is \
+        Claim -init -key cycle-time \
+            the calibration cycle time is \
             $($nextModelTimestamp - $modelTimestamp)
 
         # Should we record the points we just saw as a calibration
@@ -376,9 +375,8 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         if {[llength $seenPoses] > $SEEN_POSES_MAX} {
             set seenPoses [lreplace $seenPoses 0 0]
         }
-        Hold! -key last-seen-poses \
-            -version $nextModelFrameTimestamp \
-            Claim the calibration last-seen poses are $seenPoses
+        Claim -init -key last-seen-poses \
+            the calibration last-seen poses are $seenPoses
 
         # Next, we check if projected tag corners have been pretty
         # stable in the last few frames.
@@ -419,9 +417,8 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
         # OK, let's save this calibration pose.
         lappend calibrationPoses $pose
         puts "calibrate: APPENDED CALIBRATION TO POSES ([llength $calibrationPoses] poses collected)"
-        Hold! -on calibration -key [list poses $camera $display] \
-            -version $nextModelFrameTimestamp \
-            Claim the calibration poses from camera $camera to display $display are $calibrationPoses
+        Claim -init -on calibration -key [list poses $camera $display] \
+            the calibration poses from camera $camera to display $display are $calibrationPoses
 
         # If we have enough poses, then stop the calibration process
         # (retract the printed side length?) and do a calibration. :-)
@@ -429,26 +426,26 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
             puts "calibrate: GOT ALL CALIBRATION POSES!"
 
             # Backward compatibility: prevent legacy poses from doubling labels.
-            Hold! -save -on calibration -key poses {}
-            Hold! -save -on calibration -key [list poses $camera $display] \
-                Claim the calibration poses from camera $camera to display $display are $calibrationPoses
+            Claim -init -save -on calibration -key poses {}
+            Claim -init -save -on calibration -key [list poses $camera $display] \
+                the calibration poses from camera $camera to display $display are $calibrationPoses
 
             if {$fixupCalibration eq {}} {
                 # Don't save measurements until collection succeeds (so the user
                 # can safely abort), and keep old calibrations active during fixup
                 # until the fixup solve succeeds.
-                Hold! -save -on calibration -key calibration-measurements \
-                    Claim the calibration measurements are $measurements
-                Hold! -save -on calibration -key calibration {}
-                Hold! -save -on calibration -key [list calibration $camera $display] {}
+                Claim -init -save -on calibration -key calibration-measurements \
+                    the calibration measurements are $measurements
+                Claim -init -save -on calibration -key calibration {}
+                Claim -init -save -on calibration -key [list calibration $camera $display] {}
             }
 
-            Hold! -save -on calibration -key [list collection $camera $display] \
-                Claim calibration collected [llength $calibrationPoses] poses from camera $camera to display $display at [clock seconds]
-            Hold! -key collection-complete \
-                Claim the calibration collection completed run $calibrationId with $calibrationPoses at [clock seconds]
+            Claim -init -save -on calibration -key [list collection $camera $display] \
+                calibration collected [llength $calibrationPoses] poses from camera $camera to display $display at [clock seconds]
+            Claim -init -on $this -key collection-complete \
+                the calibration collection completed run $calibrationId with $calibrationPoses at [clock seconds]
             if {![llength [Query! /someone/ wishes to collect calibration pairs /pairs/ using measurements /m/ in session /session/]]} {
-                Hold! -key {start calibration} {}
+                Say -init -on $this -key {start calibration} {}
             }
         }
     }

@@ -444,13 +444,13 @@ When the SAM2 mask-to-image library is /mtiLib/ &\
             }
             set id [dict get $activeObjectIdsBySam2Id $sam2Id]
 
-            Hold! -on $page -key [list sam2 track mask $id] \
-                Claim $id has mask $mask in $page \
+            Claim -init -on $page -key [list sam2 track mask $id] \
+                $id has mask $mask in $page \
                     with width $slice(width) height $slice(height)
 
             set maskedIm [$mtiLib applyMaskToImage $slice $mask]
-            Hold! -on $page -key [list sam2 track masked-image $id] \
-                Claim $id has SAM2 masked image $maskedIm in $page \
+            Claim -init -on $page -key [list sam2 track masked-image $id] \
+                $id has SAM2 masked image $maskedIm in $page \
                     -destructor [list $imageLib imageFree $maskedIm]
         }
     }

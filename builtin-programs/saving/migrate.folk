@@ -47,15 +47,15 @@ When the hold save directory is /holdDirectory/ &\
     # grab geometry before deleting
     set defaultGeom [tryReadFile "$::env(HOME)/folk-data/program/default.folkgeom"]
     if {$defaultGeom != ""} {
-        Hold! -save -on calibration -key default-program-geometry \
-            Claim the default program geometry is $defaultGeom
+        Claim -init -save -on calibration -key default-program-geometry \
+            the default program geometry is $defaultGeom
     }
     tryRm "$::env(HOME)/folk-data/program/default.folkgeom"
 
     # also grab next id
     set nextId [tryReadFile "$::env(HOME)/folk-data/program/next-id.txt"]
     if {$nextId != ""} {
-        Hold! -save -on builtin-programs/print.folk -key next-id \
+        Say -init -save -on builtin-programs/print.folk -key next-id \
             the next program id is [string trim $nextId]
     }
     tryRm "$::env(HOME)/folk-data/program/next-id.txt"
@@ -64,14 +64,14 @@ When the hold save directory is /holdDirectory/ &\
     set calibrationPoses [tryReadFile "$::env(HOME)/folk-live/folk-calibration-poses.txt"]
     set calibration [tryReadFile "$::env(HOME)/folk-live/folk-calibration-output.txt"]
     if {$calibrationPoses != "" && $calibration != ""} {
-        Hold! -save -on calibration -key [list calibration \
+        Claim -init -save -on calibration -key [list calibration \
                                               [dict get $calibration camera name] \
                                               [dict get $calibration projector name]] \
-            Claim the calibration is $calibration
-        Hold! -save -on calibration -key [list poses \
+            the calibration is $calibration
+        Claim -init -save -on calibration -key [list poses \
                                               [dict get $calibration camera name] \
                                               [dict get $calibration projector name]] \
-            Claim the calibration poses are $calibrationPoses
+            the calibration poses are $calibrationPoses
     }
 
     puts "\n\n\n### MIGRATION SUCCESSFUL ###\n"
@@ -117,11 +117,11 @@ When /someone/ wishes to deserialize namespace hold with directory /directory/ &
     set camera [lindex $clause 6]
     set detectTagsKey "camera $camera detects tags"
     if {![dict exists $setupHolds $detectTagsKey]} {
-        Hold! -save -on $setup -key $detectTagsKey \
-            Wish camera $camera detects tags
+        Wish -init -save -on $setup -key $detectTagsKey \
+            camera $camera detects tags
     }
     # An unchecked setup checkbox removes its hold. Remember the migration
     # separately so subsequent boots respect that choice.
-    Hold! -save -on $setup -key $migrationKey \
-        Claim the AprilTag detection migration is complete
+    Claim -init -save -on $setup -key $migrationKey \
+        the AprilTag detection migration is complete
 }

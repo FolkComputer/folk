@@ -28,6 +28,11 @@ typedef struct WorkQueueItem {
             StatementRef when;
             Clause* whenPattern;
             StatementRef stmt;
+            // Retained VersionMap for this reaction (may be NULL).
+            VersionMap* vmap;
+            // Retained VersionMap whose inflightCount this queued item holds (may be NULL).
+            VersionMap* inflightVmap;
+            WhenKind whenKind;
         } runWhen;
         struct {
             // The subscribeRef may be invalidated while this Run is

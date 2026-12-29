@@ -68,7 +68,7 @@ Wish the web server handles route "/calibrate" with hidden true handler {
     On unmatch {
         foreach request [Query! /someone/ wishes to collect calibration pairs /pairs/ using measurements /measurements/ in session /session/] {
             if {[string match \${self + ':*'} [dict get \$request session]]} {
-                Hold! -on builtin-programs/calibrate/calibrate.folk -key {start calibration} {}
+                Say -init -on builtin-programs/calibrate/calibrate.folk -key {start calibration} {}
             }
         }
     }
