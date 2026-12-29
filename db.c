@@ -197,7 +197,26 @@ void destructorSetReleaseAll(DestructorSet* set) {
     set->destructors = NULL;
 }
 
-// Statement datatype:
+typedef struct StatementDetails {
+    MatchRef parentMatch;
+    struct VersionMap* versionMap;
+    // If the statement loses its last parent, we wait keepMs
+    // milliseconds before removing its child matches. Immutable after
+    // statement creation.
+    long keepMs;
+    // Note that statement destructors are not mutable after statement
+    // creation, so they can be safely looked up and inherited, unlike
+    // match destructors.
+    DestructorSet destructorSet;
+    pthread_mutex_t destructorSetMutex;
+    // Used for debugging (and stack traces for When bodies).
+    char sourceFileName[100];
+    int sourceLineNumber;
+} StatementDetails;
+
+// Statement datatype. There is only one Statement per clause, but multiple
+// different Claim/Wish/Says can support the same Statement. Each one of
+// these will have a different `details` entry.
 
 typedef struct Statement {
     _Atomic GenRc genRc;
@@ -208,25 +227,6 @@ typedef struct Statement {
     // Owned by the DB. clause cannot be mutated or invalidated while
     // rc > 0.
     Clause* _Atomic clause;
-
-    // If the statement loses its last parent, we wait keepMs
-    // milliseconds before removing its child matches. Immutable after
-    // statement creation.
-    long keepMs;
-
-    // Immutable set, empty outside an Atomically convergence-tracking subgraph.
-    AtomicallyVersion** atomicallyVersions;
-    int atomicallyVersionsCount;
-
-    // Note that statement destructors are not mutable after statement
-    // creation, so they can be safely looked up and inherited, unlike
-    // match destructors.
-    DestructorSet destructorSet;
-    pthread_mutex_t destructorSetMutex;
-
-    // Used for debugging (and stack traces for When bodies).
-    char sourceFileName[100];
-    int sourceLineNumber;
 
     // Mutable statement properties:
     // -----
@@ -240,6 +240,12 @@ typedef struct Statement {
     // currently waiting in work queues (incremented on enqueue,
     // decremented on dequeue or discard).
     _Atomic int queuedReactions;
+
+    // A list containing the metadata of each instance of a statement
+    // supporting this clause.
+    StatementDetails* details;
+    int detailsLen;
+    pthread_mutex_t detailsMutex;
 
     // These fields form one lifecycle state and must only be read or
     // written while lifecycleMutex is held. keepGeneration invalidates
@@ -265,8 +271,9 @@ typedef struct Match {
     // Immutable match properties:
     // -----
     int workerThreadIndex;
-    AtomicallyVersion** atomicallyVersions;
-    int atomicallyVersionsCount;
+
+    StatementRef parents[2];
+    int nParents;
 
     // Mutable match properties:
     // -----
@@ -312,7 +319,8 @@ typedef struct Hold {
 } Hold;
 
 typedef struct AtomicallyVersion {
-    int number;
+    int version;
+
 
     // Used to find older version to reap.
     struct Atomically* atomically;
@@ -322,35 +330,6 @@ typedef struct AtomicallyVersion {
     // AtomicallyVersion is 'fully converged'. This should never be
     // negative.
     int _Atomic inflightCount;
-    // After it's converged once (even if it unconverges later because
-    // new inflight work pops up), the version's statements remain
-    // visible as long as no fresher version has converged.  
-    //
-    // This gate solves a weird 'visibility livelock' situation on
-    // statements carrying multiple versions, where it's rare for the
-    // versions to all have inflightCount 0 at the same time, so the
-    // user sees a very stale older version (or blinking). (Note that
-    // for a given AtomicallyVersion, `hasConverged` only ever goes
-    // from false -> true, never back from true -> false.)
-    bool _Atomic hasConverged;
-
-    // When you do When -atomically, every time its body executes, it
-    // produces a Match and a fresh AtomicallyVersion. That Match is
-    // the rootMatch of the AtomicallyVersion. The rootMatch (and
-    // therefore all descendant statements) is artificially kept alive
-    // as long as the AtomicallyVersion hasn't been
-    // invalidated. (matchRemoveSelf won't go through if
-    // match->pinnedAtomicallyVersion is this version.)
-    //
-    // Invalidation: When a newer version converges (or when the
-    // Atomically times out), we walk all older versions' rootMatches
-    // and NULL them out.
-    Match* _Atomic rootMatch;
-
-    // When any parent of rootMatch is removed, we set
-    // parentRemovedTime, which effectively starts the countdown to
-    // timeout for this version.
-    int64_t _Atomic parentRemovedTime; // 0 at creation.
 
     int _Atomic rc;
 } AtomicallyVersion;
@@ -365,7 +344,7 @@ typedef struct Atomically {
     // be used for a new key.
     const char* _Atomic key; // Owned by the DB.
 
-    int _Atomic nextNumber;
+    int _Atomic nextVersion;
 
     // This is used by a newly converged version to reap older
     // versions.
@@ -394,6 +373,38 @@ static void atomicallyVersionRelease(AtomicallyVersion* v) {
     assert(prev > 0);
     if (prev == 1) {
         free(v);
+    }
+}
+
+// This represents the current atomic versions for each key involved. For
+// example, if I made a claim in two atomic contexts:
+// When -atomicallyWithKey gameState {
+//   When -atomicallyWithKey ball {
+//     Claim the ball position is 0.5
+//   }
+// }
+// The Claim would get a version map of
+// { "gameState": 0, "ball": 0 }
+typedef struct VersionMap {
+    int _Atomic refcount;
+    int nEntries;
+    AtomicallyVersion* entries[];
+} VersionMap;
+
+VersionMap* versionMapRef(VersionMap* map) {
+    atomic_fetch_add_explicit(&(map->refcount), memory_order_relaxed, 1);
+    return map;
+}
+
+void versionMapDropRef(VersionMap* map) {
+    int prev = atomic_fetch_sub_explicit(&(map->refcount), memory_order_release, 1);
+    assert(prev > 0);
+    if (prev == 1) {
+        atomic_load_explicit(&(map->refcount), memory_order_acquire);
+        for (int i = 0; i < map->nEntries; i++) {
+            atomicallyVersionRelease(map->entries[i]);
+        }
+        free(map);
     }
 }
 

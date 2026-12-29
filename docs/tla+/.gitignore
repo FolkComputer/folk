@@ -1,0 +1,6 @@
+*.aux
+*.log
+*.pdf
+*.tex
+*.jar
+states/
