@@ -322,21 +322,21 @@ When /someone/ wishes to collect calibration pairs /pairs/ using measurements /m
         When $stepFlag -key active-calibration {
             Claim the calibration session $session is collecting camera $camera to display $display at index $index of [llength $pairs]
             Wish to calibrate camera $camera to display $display using measurements $measurements
-            When the calibration collection completed run /run/ with /poses/ at /timestamp/ {
+            When the calibration collection completed run /run/ with /poses/ at /timestamp/ &\
+                 the calibration session $session has not collected $camera $display {
                 if {[dict get [lindex $poses 0] camera] ne $camera || [dict get [lindex $poses 0] display] ne $display} { return }
-                Claim -init -key [list collected $camera $display] \
+                Claim -next -key [list collected $camera $display] \
                     the calibration session $session collected camera $camera to display $display poses $poses at $timestamp
                 collectNextPair! $(1 + $index)
             }
         }
     }
     Claim -init -key session-complete {}
-    collectNextPair! 0
-    On unmatch {
-        Say -init -key active-calibration {}
-        Claim -init -key session-complete {}
-        foreach pair $pairs { Claim -init -key [list collected {*}$pair] {} }
+    foreach pair $pairs {
+        Claim -init -key [list collected {*}$pair] \
+            the calibration session $session has not collected {*}$pair
     }
+    collectNextPair! 0
 }
 
 # Solve a standalone pair once collection is complete. Multi-pair sessions

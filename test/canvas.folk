@@ -79,7 +79,7 @@ Assert! when /__this/ has program code /__programCode/ {
 } with environment {}
 local proc LoadProgram! {programFilename} {
     set fp [open $programFilename r]
-    Claim -init -keep 100ms -on boot.folk -key [list $programFilename code] \
+    Claim -init -on boot.folk -key [list $programFilename code] \
         $programFilename has program code [read $fp]
     close $fp
 }

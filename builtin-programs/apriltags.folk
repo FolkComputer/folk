@@ -127,13 +127,15 @@ When camera /camera/ has width /width/ height /height/ &\
         set incrementalDetector [makeAprilTagDetector $tagFamily 1.5 1]
     }
 
-    On unmatch {
-        Claim -init -key [list $this entire-frame $camera] {}
-        Claim -init -key [list $this incremental $camera] {}
-    }
+    set entireKey [list $this entire-frame $camera]
+    set incrKey [list $this incremental $camera]
+    Claim -init -key $entireKey [list $this entire-frame] detects tags {} on camera $camera at timestamp 0 in time 0
+    Claim -init -key $incrKey [list $this incremental] detects tags {} on camera $camera at timestamp 0 in time 0
 
     # Entire-frame tag detector:
-    When -serially camera $camera has gray frame /frame/ at timestamp /frameTs/ {
+    When -converged [list $this entire-frame] detects tags /prevTags/ on camera $camera at timestamp /prevTs/ in time /prevTime/ &\
+         camera $camera has gray frame /frame/ at timestamp /frameTs/ {
+        if {$frameTs <= $prevTs} { return }
         tracy zoneBegin
         tracy zoneName "entireFrameDetect: $frameTs"
 
@@ -141,7 +143,7 @@ When camera /camera/ has width /width/ height /height/ &\
             set aprilTime [time {
                 set tags [$entireFrameDetector detect $frame]
             }]
-            Claim -init -key [list $this entire-frame $camera] \
+            Claim -next -key $entireKey \
                 [list $this entire-frame] detects tags $tags on camera $camera \
                 at timestamp $frameTs in time $aprilTime
         } finally {
@@ -151,8 +153,10 @@ When camera /camera/ has width /width/ height /height/ &\
 
     # Incremental tag detector (looks at regions where there were tags
     # seen recently):
-    When the image library is /imageLib/ &\
-         -serially camera $camera has gray frame /frame/ at timestamp /frameTs/ {
+    When -converged [list $this incremental] detects tags /prevTags/ on camera $camera at timestamp /prevTs/ in time /prevTime/ &\
+         the image library is /imageLib/ &\
+         camera $camera has gray frame /frame/ at timestamp /frameTs/ {
+        if {$frameTs <= $prevTs} { return }
         tracy zoneBegin
         tracy zoneName "incrementalDetect: $frameTs"
 
@@ -210,7 +214,7 @@ When camera /camera/ has width /width/ height /height/ &\
             }]]
         }
 
-        Claim -init -key [list $this incremental $camera] \
+        Claim -next -key $incrKey \
             [list $this incremental] detects tags $tags on camera $camera \
             at timestamp $frameTs in time $aprilTime
 
@@ -248,10 +252,7 @@ When camera /camera/ has width /width/ height /height/ &\
             # have to depend on any individual short-lived detection.
             Claim -keep 100ms tag $id is present on camera $camera
 
-            # We want to not immediately destroy the entire drawlist /
-            # downstream statement set from the previous detection (give
-            # the new detection some time to converge first).
-            Claim -keep 8ms tag $id has detection $det on camera [dict get $det camera] \
+            Claim tag $id has detection $det on camera [dict get $det camera] \
                 at timestamp [dict get $det timestamp]
         }
         set aprilTime [lmap r $results {dict get $r aprilTime}]

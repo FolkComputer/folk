@@ -127,15 +127,6 @@ When the GPU library is /gpuLib/ {
     set displayLib [$cc compile]
     $displayLib initEnumeration
 
-    On unmatch {
-        foreach res [Query! $::thisNode has display /name/ with /...any/] {
-            set name [dict get $res name]
-            if {$name ne "glfw"} {
-                Claim -init -on $this -key [list display $name] {}
-            }
-        }
-    }
-
     fn syncDisplays {displayLib this publishedDisplays} {
         set nextDisplays [dict create]
         if {[catch {

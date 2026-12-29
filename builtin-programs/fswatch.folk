@@ -28,7 +28,7 @@ try {
         puts "fswatch: $changedPath updated, reloading."
         set fp [open $changedPath r]; set programCode [read $fp]; close $fp
 
-        Claim -init -keep 100ms -on boot.folk -key [list $changedPath code] \
+        Claim -init -on boot.folk -key [list $changedPath code] \
             $changedPath has program code $programCode
     }
 } on error err {

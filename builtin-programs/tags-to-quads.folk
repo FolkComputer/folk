@@ -462,10 +462,6 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
 
         Claim -init -key $poseKey tag $tag has pose {} at timestamp 0
         Claim -init -key $stabKey tag $tag is stabilized with state {}
-        On unmatch {
-            Claim -init -key $poseKey {}
-            Claim -init -key $stabKey {}
-        }
 
         # Step tag pose, stabilization state, and derived quad atomically
         # with Claim -next whenever a newer detection converges.

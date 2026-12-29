@@ -19,12 +19,18 @@ EXTENDS Integers
 (*                             \* Key stepped by `Claim -next` (or NoKey)  *)
 (*     initKey   : AtomicallyKeys \cup {NoKey}                             *)
 (*                             \* Key seeded by `Claim -init` (or NoKey)   *)
+(*     \* Optional boolean field `detached` (default FALSE):               *)
+(*     \*   FALSE = sequence owned by creating Match (auto-cleared on      *)
+(*     \*           unmatch unless initKey is already in parentVmap)       *)
+(*     \*   TRUE  = `-detached` (unowned, survives creating Match unmatch) *)
 (*   ]                                                                     *)
 (*                                                                         *)
 (* ClaimAction (elements returned by `WhenBody(when, parentClauses)`):     *)
 (*   [                                                                     *)
-(*     kind   : {"claim", "next", "init"}, \* Claim / -next / -init        *)
-(*     clause : Clauses                    \* Clause being claimed         *)
+(*     kind   : {"claim", "next", "init", "clear_next", "clear_init"},     *)
+(*                             \* Claim / -next / -init / -next {} /       *)
+(*                             \* -init {}                                 *)
+(*     clause : Clauses        \* Clause being claimed (ignored for clear) *)
 (*   ]                                                                     *)
 (*                                                                         *)
 (* StatementEntry (elements of variable `statements`):                     *)
@@ -69,18 +75,25 @@ VARIABLES
     matches,            \* Set of live Match records
     latestConverged,    \* Function [AtomicallyKeys -> Int] (-1 = not yet converged)
     nextAlloc,          \* Function [AtomicallyKeys -> Nat] (next unallocated version)
-    initVersions,       \* Set of <<key, version>> owned by Claim -init
-    nextVersions        \* Set of <<key, version>> owned by Claim -next
+    initVersions,       \* Set of <<key, version>> owned by Claim -init (or clear/tombstone)
+    nextVersions,       \* Set of <<key, version>> owned by Claim -next (or clear_next)
+    seqOwner            \* Function [AtomicallyKeys -> MatchId \cup {NoOwner}]
 
-vars == <<statements, matches, latestConverged, nextAlloc, initVersions, nextVersions>>
+vars == <<statements, matches, latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
 
 -----------------------------------------------------------------------------
-\* VersionMap Helpers
+\* VersionMap & Ownership Helpers
 -----------------------------------------------------------------------------
 
 EmptyVersionMap == [entryKey \in {} |-> 0]
 
 SingletonVersionMap(key, version) == [entryKey \in {key} |-> version]
+
+NoOwner == <<NoKey, {}>>
+
+MatchId(match) == <<match.when.id, match.parentClauses>>
+
+IsDetached(when) == "detached" \in DOMAIN when /\ when.detached
 
 Compatible(vmap1, vmap2) ==
     \A key \in (DOMAIN vmap1 \cap DOMAIN vmap2) : vmap1[key] = vmap2[key]
@@ -209,20 +222,50 @@ Init ==
     /\ matches         = {}
     /\ initVersions    = { <<key, 0>> : key \in initKeys }
     /\ nextVersions    = {}
+    /\ seqOwner        = [key \in AtomicallyKeys |-> NoOwner]
+
+\* Helper: has an -init or owner-death tombstone already been allocated on
+\* `key` strictly after `ver`?
+HasNewerInit(key, ver) ==
+    \E v \in (ver + 1)..(nextAlloc[key] - 1) : <<key, v>> \in initVersions
 
 \* Spawn a new Match when no live Match exists for (when, parentClauses).
+\* If when.initKey # NoKey:
+\*   - `-detached` always allocates a fresh version and clears ownership to NoOwner.
+\*   - Scoped (default) when initKey \notin DOMAIN parentVmap: allocates a fresh
+\*     version and claims ownership of initKey for newMatch.
+\*   - Scoped self-reset (initKey \in DOMAIN parentVmap): if a newer -init or
+\*     owner-death tombstone already exists (> parentVmap[initKey]), the stale
+\*     self-reset is dropped; otherwise allocates a fresh version while preserving
+\*     the outer seqOwner[initKey].
 SpawnNewMatch(when, parents) ==
     /\ EnabledNewImmediateMatch(when, parents, statements, matches, latestConverged)
-    /\ LET initVersion == IF when.initKey # NoKey THEN nextAlloc[when.initKey] ELSE 0
-           newMatch    == MakeMatch(when, ParentClauses(parents), MergeAll(parents), initVersion)
+    /\ LET parentVmap    == MergeAll(parents)
+           isSelfReset   == when.initKey # NoKey /\ when.initKey \in DOMAIN parentVmap /\ ~IsDetached(when)
+           dropSelfInit  == isSelfReset /\ HasNewerInit(when.initKey, parentVmap[when.initKey])
+           allocatesInit == when.initKey # NoKey /\ ~dropSelfInit
+           initVersion   == IF allocatesInit THEN nextAlloc[when.initKey] ELSE 0
+           bodyWhen      == IF dropSelfInit THEN [when EXCEPT !.initKey = NoKey] ELSE when
+           rawMatch      == MakeMatch(bodyWhen, ParentClauses(parents), parentVmap, initVersion)
+           newMatch      == [rawMatch EXCEPT !.when = when,
+                                             !.pendingClaims = IF dropSelfInit
+                                                               THEN { a \in rawMatch.pendingClaims : a.kind \notin {"init", "clear_init"} }
+                                                               ELSE rawMatch.pendingClaims]
        IN
        /\ matches'      = matches \cup { newMatch }
-       /\ nextAlloc'    = IF when.initKey # NoKey
+       /\ nextAlloc'    = IF allocatesInit
                           THEN [nextAlloc EXCEPT ![when.initKey] = @ + 1]
                           ELSE nextAlloc
-       /\ initVersions' = IF when.initKey # NoKey
+       /\ initVersions' = IF allocatesInit
                           THEN initVersions \cup { <<when.initKey, initVersion>> }
                           ELSE initVersions
+       /\ seqOwner'     = IF allocatesInit THEN
+                              IF IsDetached(when)
+                              THEN [seqOwner EXCEPT ![when.initKey] = NoOwner]
+                              ELSE IF when.initKey \notin DOMAIN parentVmap
+                                   THEN [seqOwner EXCEPT ![when.initKey] = MatchId(newMatch)]
+                                   ELSE seqOwner
+                          ELSE seqOwner
        /\ UNCHANGED <<statements, latestConverged, nextVersions>>
 
 \* Unchanged parentClauses reappeared under a new VersionMap:
@@ -239,11 +282,11 @@ PinOrQueueMatch(match, parents) ==
                             \cup { [match EXCEPT !.vmaps = @ \cup { pinVmap }] }
            /\ statements' = statements
                             \cup { [clause |-> c, vmap |-> claimVmap] : c \in match.emittedClaims }
-           /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions>>
+           /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
        ELSE
            /\ matches'    = (matches \ {match})
                             \cup { [match EXCEPT !.pendingPins = @ \cup { pinVmap }] }
-           /\ UNCHANGED <<statements, latestConverged, nextAlloc, initVersions, nextVersions>>
+           /\ UNCHANGED <<statements, latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
 
 \* Emit a present-step `Claim` from a running Match body (forbidden in When -converged).
 EmitClaim(match, action) ==
@@ -255,7 +298,7 @@ EmitClaim(match, action) ==
     /\ matches'    = (matches \ {match})
                      \cup { [match EXCEPT !.pendingClaims = @ \ {action},
                                           !.emittedClaims = @ \cup {action.clause}] }
-    /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions>>
+    /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
 
 \* Emit a `Claim -init` into the INIT version allocated when this Match spawned.
 EmitInit(match, action) ==
@@ -270,21 +313,33 @@ EmitInit(match, action) ==
                                            vmap   |-> SingletonVersionMap(initKey, initVer)] }
        /\ matches'    = (matches \ {match})
                         \cup { [match EXCEPT !.pendingClaims = @ \ {action}] }
-       /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions>>
+       /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
 
-\* Emit a `Claim -next`: advances ONLY targetKey.
-\* Drops stale -next if nextVersion was already claimed by Claim -init or already converged.
+\* Emit an explicit empty clear `Claim -init {}`: version was allocated at spawn
+\* with 0 statements, so simply consume the action.
+EmitClearInit(match, action) ==
+    /\ match \in matches
+    /\ ~match.bodyFinished
+    /\ match.when.initKey # NoKey
+    /\ action \in match.pendingClaims /\ action.kind = "clear_init"
+    /\ matches' = (matches \ {match})
+                  \cup { [match EXCEPT !.pendingClaims = @ \ {action}] }
+    /\ UNCHANGED <<statements, latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
+
+\* Emit a `Claim -next` (or explicit empty clear `Claim -next {}`): advances ONLY targetKey.
+\* Drops stale -next if nextVersion was already claimed by Claim -init (or tombstone)
+\* or already converged.
 EmitNext(match, action) ==
     /\ match \in matches
     /\ ~match.bodyFinished
-    /\ action \in match.pendingClaims /\ action.kind = "next"
+    /\ action \in match.pendingClaims /\ action.kind \in {"next", "clear_next"}
     /\ match.when.targetKey \in DOMAIN match.bodyVmap
     /\ LET targetKey   == match.when.targetKey
            nextVersion == match.bodyVmap[targetKey] + 1
            isDropped   == \/ <<targetKey, nextVersion>> \in initVersions
                           \/ nextVersion <= latestConverged[targetKey]
        IN
-       /\ statements'   = IF isDropped THEN statements
+       /\ statements'   = IF isDropped \/ action.kind = "clear_next" THEN statements
                           ELSE statements \cup { [clause |-> action.clause,
                                                   vmap   |-> SingletonVersionMap(targetKey, nextVersion)] }
        /\ nextVersions' = IF isDropped THEN nextVersions
@@ -293,7 +348,7 @@ EmitNext(match, action) ==
                           ELSE [nextAlloc EXCEPT ![targetKey] = IF @ <= nextVersion THEN nextVersion + 1 ELSE @]
        /\ matches'      = (matches \ {match})
                           \cup { [match EXCEPT !.pendingClaims = @ \ {action}] }
-       /\ UNCHANGED <<latestConverged, initVersions>>
+       /\ UNCHANGED <<latestConverged, initVersions, seqOwner>>
 
 \* Worker finishes evaluating a Match body; pendingPins can now drain.
 FinishMatchBody(match) ==
@@ -301,7 +356,7 @@ FinishMatchBody(match) ==
     /\ ~match.bodyFinished
     /\ match.pendingClaims = {}
     /\ matches' = (matches \ {match}) \cup { [match EXCEPT !.bodyFinished = TRUE] }
-    /\ UNCHANGED <<statements, latestConverged, nextAlloc, initVersions, nextVersions>>
+    /\ UNCHANGED <<statements, latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
 
 \* Drain one queued pin after bodyFinished: attach pinVmap and propagate to emittedClaims.
 DrainPendingPin(match, pinVmap) ==
@@ -314,7 +369,7 @@ DrainPendingPin(match, pinVmap) ==
                                              !.vmaps       = @ \cup {pinVmap}] }
        /\ statements' = statements
                         \cup { [clause |-> c, vmap |-> claimVmap] : c \in match.emittedClaims }
-       /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions>>
+       /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions, seqOwner>>
 
 \* Key converges to nextVersion once all atomic When work (new matches, pins, in-flight bodies/pins)
 \* for (key, nextVersion) has completed.
@@ -345,24 +400,35 @@ Converge(key) ==
        IN
        /\ latestConverged' = convNext
        /\ matches'         = matches \cup newConvergedMatches
-       /\ UNCHANGED <<statements, nextAlloc, initVersions, nextVersions>>
+       /\ UNCHANGED <<statements, nextAlloc, initVersions, nextVersions, seqOwner>>
 
 \* Background GC: reap all statements and Match pins for a superseded (key, oldVersion).
+\* If any Match dies (no remaining vmaps or pendingPins), automatically emit an empty
+\* tombstone -init version for every sequence key currently owned by that Match!
 ReapVersion(key, oldVersion) ==
     /\ oldVersion < latestConverged[key]
     /\ LET IsDeadVmap(vmap) == key \in DOMAIN vmap /\ vmap[key] = oldVersion
            deadStmts == { s \in statements : IsDeadVmap(s.vmap) }
            reapableMatches ==
                { m \in matches : m.bodyFinished /\ \E v \in m.vmaps : IsDeadVmap(v) }
+           survivingMatches ==
+               { m \in reapableMatches :
+                     { v \in m.vmaps : ~IsDeadVmap(v) } # {} \/ m.pendingPins # {} }
+           dyingMatches == reapableMatches \ survivingMatches
+           tombstoneKeys ==
+               { k \in AtomicallyKeys : \E m \in dyingMatches : seqOwner[k] = MatchId(m) }
        IN
        /\ (deadStmts # {} \/ reapableMatches # {})
-       /\ statements' = statements \ deadStmts
-       /\ matches' =
-              (matches \ reapableMatches)
-              \cup { [m EXCEPT !.vmaps = { v \in m.vmaps : ~IsDeadVmap(v) }] :
-                       m \in { m \in reapableMatches :
-                                 { v \in m.vmaps : ~IsDeadVmap(v) } # {} \/ m.pendingPins # {} } }
-       /\ UNCHANGED <<latestConverged, nextAlloc, initVersions, nextVersions>>
+       /\ statements'   = statements \ deadStmts
+       /\ matches'      = (matches \ reapableMatches)
+                          \cup { [m EXCEPT !.vmaps = { v \in m.vmaps : ~IsDeadVmap(v) }] :
+                                   m \in survivingMatches }
+       /\ seqOwner'     = [k \in AtomicallyKeys |->
+                              IF k \in tombstoneKeys THEN NoOwner ELSE seqOwner[k]]
+       /\ initVersions' = initVersions \cup { <<k, nextAlloc[k]>> : k \in tombstoneKeys }
+       /\ nextAlloc'    = [k \in AtomicallyKeys |->
+                              IF k \in tombstoneKeys THEN nextAlloc[k] + 1 ELSE nextAlloc[k]]
+       /\ UNCHANGED <<latestConverged, nextVersions>>
 
 Next ==
     \/ \E when \in { w \in Whens : w.kind \in {"when", "nonatomic"} } :
@@ -370,7 +436,8 @@ Next ==
     \/ \E match \in matches :
            \E parents \in CandidateParents(match.when, statements) : PinOrQueueMatch(match, parents)
     \/ \E match \in matches : \E action \in match.pendingClaims :
-           EmitClaim(match, action) \/ EmitInit(match, action) \/ EmitNext(match, action)
+           EmitClaim(match, action) \/ EmitInit(match, action)
+           \/ EmitClearInit(match, action) \/ EmitNext(match, action)
     \/ \E match \in matches : FinishMatchBody(match)
     \/ \E match \in matches : \E pinVmap \in match.pendingPins : DrainPendingPin(match, pinVmap)
     \/ \E key \in AtomicallyKeys : Converge(key)
@@ -383,10 +450,13 @@ Fairness ==
     /\ WF_vars(\E match \in matches :
                   \E parents \in CandidateParents(match.when, statements) : PinOrQueueMatch(match, parents))
     /\ WF_vars(\E match \in matches : \E action \in match.pendingClaims :
-                  EmitClaim(match, action) \/ EmitInit(match, action) \/ EmitNext(match, action))
+                  EmitClaim(match, action) \/ EmitInit(match, action)
+                  \/ EmitClearInit(match, action) \/ EmitNext(match, action))
     /\ WF_vars(\E match \in matches : FinishMatchBody(match))
     /\ WF_vars(\E match \in matches : \E pinVmap \in match.pendingPins : DrainPendingPin(match, pinVmap))
     /\ \A key \in AtomicallyKeys : WF_vars(Converge(key))
+    /\ \A key \in AtomicallyKeys :
+           WF_vars(\E oldVer \in 0..(latestConverged[key] - 1) : ReapVersion(key, oldVer))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -406,7 +476,7 @@ NoTornState ==
 NoSpeculativeLeaks ==
     \A stmt \in VisibleStatements : \A key \in DOMAIN stmt.vmap : ~HasInflight(key, stmt.vmap[key])
 
-\* -init and -next never share the same version number.
+\* -init (including clears/tombstones) and -next never share the same version number.
 NoMixedVersionOwner ==
     initVersions \cap nextVersions = {}
 
@@ -420,6 +490,11 @@ ContiguousVersions ==
 UniqueLiveMatches ==
     \A m1, m2 \in matches :
         (m1.when = m2.when /\ m1.parentClauses = m2.parentClauses) => m1 = m2
+
+\* Every non-detached sequence owner must be a live Match.
+OwnerIsLiveOrNone ==
+    \A key \in AtomicallyKeys :
+        seqOwner[key] # NoOwner => \E m \in matches : MatchId(m) = seqOwner[key]
 
 \* Newly allocated versions must always be strictly ahead of latestConverged.
 NoWriteToConvergedVersion ==

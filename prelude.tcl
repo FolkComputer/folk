@@ -364,6 +364,7 @@ proc Say {args} {
     set hasOn false
     set on ""
     set saveHold false
+    set isDetached false
     set destructorCode {}
 
     set pattern [list]
@@ -407,6 +408,8 @@ proc Say {args} {
             set hasOn true
         } elseif {$term eq "-save"} {
             set saveHold true
+        } elseif {$term eq "-detached"} {
+            set isDetached true
         } elseif {$term eq "-destructor"} {
             incr i
             set destructorCode [lindex $args $i]
@@ -427,6 +430,12 @@ proc Say {args} {
     }
     if {($hasKey || $hasOn || $saveHold) && $atomicMode ne "init" && $atomicMode ne "next"} {
         error "Say: -key/-on/-save can only be used with -init or -next"
+    }
+    if {$isDetached && $atomicMode ne "init"} {
+        error "Say: -detached can only be used with -init"
+    }
+    if {$atomicMode eq "init" && ($isDetached || $saveHold)} {
+        set atomicMode "init-detached"
     }
 
     # Explicit empty clear: `Say -init/-next -key $k {}`, `Claim -init/-next -key $k {}`,
@@ -528,6 +537,7 @@ proc When {args} {
     set hasOn false
     set on ""
     set saveHold false
+    set isDetached false
 
     set pattern [list]
     for {set i 0} {$i < [llength $args]} {incr i} {
@@ -580,6 +590,8 @@ proc When {args} {
             set hasOn true
         } elseif {$term eq "-save"} {
             set saveHold true
+        } elseif {$term eq "-detached"} {
+            set isDetached true
         } else {
             lappend pattern $term
         }
@@ -587,6 +599,12 @@ proc When {args} {
 
     if {($hasKey || $hasOn || $saveHold) && $sayAtomicMode ne "init" && $sayAtomicMode ne "next"} {
         error "When: -key/-on/-save can only be used with -init or -next"
+    }
+    if {$isDetached && $sayAtomicMode ne "init"} {
+        error "When: -detached can only be used with -init"
+    }
+    if {$sayAtomicMode eq "init" && ($isDetached || $saveHold)} {
+        set sayAtomicMode "init-detached"
     }
 
     if {$isNonCapturing} {

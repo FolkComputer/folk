@@ -440,7 +440,6 @@ When the image library is /imageLib/ {
         } finally {
             if {$video ne {}} { $videoLib videoClose $video }
             if {$stream ne {}} { $audioLib audioStreamClose $stream }
-            Claim -init -key $frameKey {}
         }
     }
 }

@@ -194,7 +194,7 @@ When /thing/ has terminal /term/ spawning /cmd/ {
   Wish tag $thing is stabilized
   Claim $thing handles keyboard input
 
-  When -serially the clock time is /t/ {
+  When the clock time is /t/ {
     set text [$terminalLib termRead $term]
     When $thing has terminal canvas /canvas/ {
       Wish to draw text onto $canvas with text $text position {0.01 0.01} \

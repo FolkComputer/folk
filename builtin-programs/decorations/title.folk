@@ -6,7 +6,7 @@
 # Wish $this is left-margined "This is left-margined text"
 
 When /thing/ has quad /quad/ {
-    Claim -keep 50ms $thing has a quad
+    Claim $thing has a quad
 }
 
 When the quad library is /quadLib/ &\

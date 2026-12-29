@@ -1,0 +1,96 @@
+# Verifies scoped sequence ownership, automatic tombstone cleanup on owner
+# Match unmatch, ownership takeover, and -detached persistence.
+
+# --- 1. Scoped ownership + automatic cleanup across -next steps ---
+When owner_alive {
+    Claim -init -key pose pose_val 0
+}
+
+When -converged pose_val /n/ {
+    if {$n < 5} {
+        sleep 0.01
+        Claim -next pose_val [+ $n 1]
+    }
+}
+
+Assert! owner_alive
+set deadline [expr {[clock milliseconds] + 2000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! -atomically pose_val 5]] == 1} { break }
+    sleep 0.01
+}
+assert {[llength [Query! -atomically pose_val 5]] == 1}
+
+# Retracting owner_alive unmatches `When owner_alive`, which must automatically
+# tombstone and reap `pose` without any `On unmatch`!
+Retract! owner_alive
+set cleaned false
+set deadline [expr {[clock milliseconds] + 2000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! /someone/ claims pose_val /n/]] == 0} {
+        set cleaned true
+        break
+    }
+    sleep 0.01
+}
+assert {$cleaned}
+
+# --- 2. Ownership takeover: M2 takes over from M1; M1 dying must NOT clear M2 ---
+When m1_alive {
+    Claim -init -key shared shared_val from_m1
+}
+When m2_alive {
+    Claim -init -key shared shared_val from_m2
+}
+
+Assert! m1_alive
+set deadline [expr {[clock milliseconds] + 2000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! -atomically shared_val from_m1]] == 1} { break }
+    sleep 0.01
+}
+assert {[llength [Query! -atomically shared_val from_m1]] == 1}
+
+Assert! m2_alive
+set deadline [expr {[clock milliseconds] + 2000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! -atomically shared_val from_m2]] == 1} { break }
+    sleep 0.01
+}
+assert {[llength [Query! -atomically shared_val from_m2]] == 1}
+
+# M1 dies -> M2 owns `shared`, so `from_m2` must survive!
+Retract! m1_alive
+sleep 0.1
+assert {[llength [Query! -atomically shared_val from_m2]] == 1}
+
+# Now M2 dies -> `shared` must be automatically cleaned up!
+Retract! m2_alive
+set sharedCleaned false
+set deadline [expr {[clock milliseconds] + 2000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! /someone/ claims shared_val /v/]] == 0} {
+        set sharedCleaned true
+        break
+    }
+    sleep 0.01
+}
+assert {$sharedCleaned}
+
+# --- 3. -detached survives its creating Match unmatching ---
+When saver_alive {
+    Claim -init -detached -key persisted persisted_val ok
+}
+Assert! saver_alive
+set deadline [expr {[clock milliseconds] + 2000}]
+while {[clock milliseconds] < $deadline} {
+    if {[llength [Query! -atomically persisted_val ok]] == 1} { break }
+    sleep 0.01
+}
+assert {[llength [Query! -atomically persisted_val ok]] == 1}
+
+Retract! saver_alive
+sleep 0.1
+assert {[llength [Query! -atomically persisted_val ok]] == 1}
+
+Exit! 0

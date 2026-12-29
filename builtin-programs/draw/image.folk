@@ -60,7 +60,7 @@ When the collected results for {/loader/ is an image loader} are /loaders/ {
             set loader [dict get $loaderResult loader]
             set result [{*}$loader $path]
             if {$result ne {}} {
-                Claim -init -key [list cache $impath] \
+                Claim -init -detached -key [list cache $impath] \
                     the image path $impath maps to cached image $result
                 return $result
             }

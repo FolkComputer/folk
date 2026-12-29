@@ -114,7 +114,7 @@ When /editor/ is an editor with /...options/ {
     # Load in defaults for the editor if it hasn't been initialized
     set results [Query! /somebody/ claims editor $editor has cursor /anything/]
     if {[llength $results] == 0} {
-        When -init -key editor-state-of:$editor {
+        When -init -detached -key editor-state-of:$editor {
             Claim editor $editor has cursor 0
             Claim editor $editor has max cursor x 0
             Claim editor $editor has viewport position [list 0 0]
@@ -127,7 +127,7 @@ When /editor/ is an editor with /...options/ {
 
     set clipResults [Query! /somebody/ claims editor $editor has clipboard /anything/]
     if {[llength $clipResults] == 0} {
-        Claim -init -key clipboard-of:$editor editor $editor has clipboard ""
+        Claim -init -detached -key clipboard-of:$editor editor $editor has clipboard ""
     }
 
     # Load in initial program code (note, this buffer is shared between
@@ -367,7 +367,7 @@ When /keyboard/ is a keyboard with path /kbPath/ /...anything/ &\
                 set vpY $($cursorY - $vpHeight + 1)
             }
 
-            When -init -keep 12ms -key editor-state-of:$editor {
+            When -init -key editor-state-of:$editor {
                 Claim editor $editor has viewport position [list $vpX $vpY]
                 Claim editor $editor has cursor $cursor
                 Claim editor $editor has max cursor x $maxCursorX

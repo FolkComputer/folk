@@ -215,7 +215,7 @@ Statement* InitStatementGloballyAcquiring(const char *key,
                                           const char *sourceFileName, int sourceLineNumber,
                                           Match* inheritDestructorsFromMatch) {
     Atomically* atomically = dbGetOrCreateAtomically(db, key);
-    VersionMap* vmap = dbAcquireInitVersion(db, atomically);
+    VersionMap* vmap = dbAcquireInitVersion(db, atomically, NULL, true, NULL);
     Statement* newStmt = NULL;
 
     if (clause->nTerms > 0) {
@@ -247,7 +247,8 @@ typedef enum SayAtomicMode {
     SAY_ATOMIC_INHERIT = 0,
     SAY_ATOMIC_NONATOMIC = 1,
     SAY_ATOMIC_INIT = 2,
-    SAY_ATOMIC_NEXT = 3
+    SAY_ATOMIC_INIT_DETACHED = 3,
+    SAY_ATOMIC_NEXT = 4
 } SayAtomicMode;
 
 static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
@@ -293,7 +294,7 @@ static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
         parent = curMatch != NULL ? matchRef(db, curMatch) : MATCH_REF_NULL;
         vmap = NULL;
         isNonAtomicChild = true;
-    } else if (atomicMode == SAY_ATOMIC_INIT) {
+    } else if (atomicMode == SAY_ATOMIC_INIT || atomicMode == SAY_ATOMIC_INIT_DETACHED) {
         Atomically* targetAtomically = NULL;
         if (atomicKey != NULL && atomicKey[0] != '\0') {
             targetAtomically = dbGetOrCreateAtomically(db, atomicKey);
@@ -312,7 +313,16 @@ static int Say(Jim_Interp* interp, Clause* clause, long keepMs,
             versionMapDropRef(bodyVmap);
         }
 
-        vmap = dbAcquireInitVersion(db, targetAtomically);
+        // If -keep is given on a non-empty -init, delayed keep removal on the
+        // statement itself handles parent unmatch (don't immediately tombstone).
+        bool isDetached = (atomicMode == SAY_ATOMIC_INIT_DETACHED) ||
+                          (clause->nTerms > 0 && keepMs > 0);
+        bool dropped = false;
+        vmap = dbAcquireInitVersion(db, targetAtomically, curMatch, isDetached, &dropped);
+        if (dropped) {
+            clauseFree(clause);
+            return JIM_OK;
+        }
         releaseInitInflight = true;
 
         // If -keep is given inside a match for a non-empty statement, tie
@@ -430,6 +440,8 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
         atomicMode = SAY_ATOMIC_NONATOMIC;
     } else if (strcmp(modeStr, "init") == 0) {
         atomicMode = SAY_ATOMIC_INIT;
+    } else if (strcmp(modeStr, "init-detached") == 0) {
+        atomicMode = SAY_ATOMIC_INIT_DETACHED;
     } else if (strcmp(modeStr, "next") == 0) {
         atomicMode = SAY_ATOMIC_NEXT;
     } else {
@@ -445,7 +457,9 @@ static int SayWithSourceFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv)
         destructorCode = NULL;
     }
 
-    if (self->inSubscription && atomicMode != SAY_ATOMIC_INIT) {
+    if (self->inSubscription &&
+        atomicMode != SAY_ATOMIC_INIT &&
+        atomicMode != SAY_ATOMIC_INIT_DETACHED) {
         Jim_SetResultString(interp, "Cannot call Say within Subscribe (use -init)", -1);
         goto err;
     }

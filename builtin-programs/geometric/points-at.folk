@@ -90,7 +90,7 @@ When $rect has quad /quad/ in space "display $disp" {
             Claim -keep 50ms $rect points $direction with length $l at $target
 
             set color green
-            When -init -keep 16ms -key [list $rect $direction $disp pointer] {
+            When -init -key [list $rect $direction $disp pointer] {
                 Wish to draw a line onto $disp with \
                     points [list $from $to] width 4 \
                     color $color
@@ -102,7 +102,7 @@ When $rect has quad /quad/ in space "display $disp" {
     }
 
     When /nobody/ claims $rect points /anything/ at /anything/ {
-        When -init -keep 16ms -key [list $rect $direction $disp pointer] {
+        When -init -key [list $rect $direction $disp pointer] {
             Wish to draw a line onto $disp with \
                 points [list $from $to] width 4 \
                 color $color
@@ -111,10 +111,6 @@ When $rect has quad /quad/ in space "display $disp" {
                 color $color filled false
         }
     }
-}
-
-On unmatch {
-    Say -init -key [list $rect $direction $disp pointer] {}
 }
 
 }

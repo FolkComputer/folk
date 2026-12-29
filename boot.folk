@@ -62,7 +62,6 @@ local proc LoadProgram! {programFilename} {
     }
 
     Claim -init -on boot.folk -key [list $programFilename code] \
-        -keep 100ms \
         $programFilename has program code $code
 }
 foreach programFilename [list {*}[glob -nocomplain builtin-programs/*.folk] \

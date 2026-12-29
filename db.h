@@ -174,10 +174,20 @@ void dbSetOnLookaheadWakeCallback(Db* db, DbOnLookaheadWakeFn onLookaheadWake);
 Atomically* dbGetOrCreateAtomically(Db* db, const char* key);
 
 // Allocate a fresh -init version on `atomically`.
+// - If `isDetached` or `curMatch == NULL`: clears sequence owner to NULL.
+// - If scoped (`!isDetached && curMatch != NULL`) and `atomically` is NOT in
+//   `curMatch->bodyVmap`: claims ownership for `curMatch` (auto-tombstoned on
+//   `curMatch` unmatch unless taken over).
+// - If scoped self-reset (`atomically` IS in `curMatch->bodyVmap`): preserves
+//   the outer owner; drops (sets *outDropped = true, returns NULL) if a newer
+//   -init or owner-death tombstone already exists (> curVer).
+//
 // Returns a retained Singleton VersionMap { atomically -> initVer } with
 // inflightCount = 1 owned by the caller (caller must call
 // versionMapInflightDecr after statement insertion or empty clear).
-VersionMap* dbAcquireInitVersion(Db* db, Atomically* atomically);
+VersionMap* dbAcquireInitVersion(Db* db, Atomically* atomically,
+                                 Match* curMatch, bool isDetached,
+                                 bool* outDropped);
 
 // Resolve the -next version (`curVer + 1`) for `atomically` given `match`.
 // Returns a retained Singleton VersionMap { atomically -> nextVer }, or

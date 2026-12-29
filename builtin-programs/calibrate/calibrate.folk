@@ -88,7 +88,6 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     # `displayResolution` and `cameraResolution` and `tagsSize`.
     Claim -init -key last-seen-poses \
         the calibration last-seen poses are [list]
-    On unmatch { Claim -init -key last-seen-poses {} }
     set SEEN_POSES_MAX 3
 
     # Backward compatibility: clear legacy poses so old and scoped counts
@@ -154,16 +153,12 @@ When camera /camera/ has width /cameraWidth/ height /cameraHeight/ &\
     Claim the calibration HoldDefaultModel! is [fn HoldDefaultModel!]
     HoldDefaultModel! 1.0
 
-    On unmatch {
-        Claim -init -key H_modelToDisplay {}
-    }
-
     When -converged the calibration poses max is /calibrationPosesMax/ &\
          the calibration model-to-display homography is /H_modelToDisplay/ with /...modelToDisplayOpts/ &\
          the calibration last-seen poses are /seenPoses/ &\
          the calibration poses from camera $camera to display $display are /calibrationPoses/ &\
          the calibration cycle time is /prevCycleTime/ &\
-         -serially camera $camera has gray frame /frame/ at timestamp /frameTimestamp/ {
+         camera $camera has gray frame /frame/ at timestamp /frameTimestamp/ {
         if {$fixupCalibration ne {}} { set calibrationPosesMax 1 }
         if {[llength [Query! the calibration collection completed run $calibrationId with /poses/ at /timestamp/]]} { return }
 

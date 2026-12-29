@@ -20,8 +20,8 @@ Assert! when {
             }
 
             Retract! we are active
-            When -init -key fn2-outer {sleep 1; When {
-                When -init -key fn2-inner {
+            When -init -detached -key fn2-outer {sleep 1; When {
+                When -init -detached -key fn2-inner {
                     hello $t
                 }
             }}
