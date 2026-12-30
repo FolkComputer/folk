@@ -16,24 +16,15 @@ When the GPU library is /gpuLib/ &\
      the GPU pipeline library is /pipelineLib/ &\
      the GPU pipeline compiler library is /pipelineCompilerLib/ {
 
-# HACK: This isn't reactive because 1. we can't really rerun this
-# block because all the weird GPU initialization stuff, and 2. on
-# macOS, the reactivity is fake and wouldn't work.
-sleep 1
-set useDisplays [Query! /someone/ wishes $::thisNode uses display /display/ with /...displayOpts/]
-
+# The macOS boot shim runs this body directly on the main thread.
+if {![info exists this]} { set this builtin-programs/gpu/draw.folk }
 fn defineVulkanHandleType
-
-set useGlfw false
-foreach result $useDisplays {
-    if {$result(display) eq "glfw"} {
-        set useGlfw true
-    }
-}
+set useGlfw [expr {![$gpuLib getSupportsDisplay]}]
 
 set cc [C]
 $cc cflags -I./vendor
 $cc include <stdlib.h>
+$cc include <string.h>
 $cc include <unistd.h>
 $cc include <pthread.h>
 $cc code {
@@ -51,10 +42,9 @@ if {$useGlfw} {
 $cc extend $gpuLib
 $cc extend $pipelineLib
 
-local proc vktry {call} { string map {\n " "} [csubst {{
+fn vktry {call} { string map {\n " "} [csubst {{
     VkResult res = $call;
     if (res != VK_SUCCESS) {
-        /* TODO: We also need to unwind all the GPU state. */
         FOLK_ERROR("Failed $call: %s (%d)\n", VkResultToString(res), res);
     }
 }}] }
@@ -64,8 +54,8 @@ $cc code [subst {
         VkSurfaceKHR surface;
         VkSwapchainKHR swapchain;
         uint32_t swapchainImageCount;
-        VkFormat swapchainImageFormat;
         VkFramebuffer* swapchainFramebuffers;
+        VkImageView* swapchainImageViews;
         VkExtent2D swapchainExtent;
 
         uint32_t imageIndex;
@@ -94,7 +84,9 @@ $cc rtype DisplayState* {
     $robj = Jim_NewStringObj(interp, buf, -1);
 }
 
-$cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refreshRate} DisplayState* {
+# Allocate separately so the render thread can close even a partially
+# initialized display when a Vulkan call raises a Folk error.
+$cc proc newDisplay {} DisplayState* {
     volkInitialize();
     volkLoadInstanceOnly(*instance_ptr());
 
@@ -104,16 +96,46 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
     physicalDevice = *physicalDevice_ptr();
 
     DisplayState* ds = calloc(1, sizeof(DisplayState));
+    if (!ds) { FOLK_ERROR("Out of memory initializing display"); }
+    return ds;
+}
 
+$cc proc closeDisplay {DisplayState* ds} void {
+    if (currentDisplay == ds) currentDisplay = NULL;
+    // The shared queue can still reference this display's images/semaphores.
+    pthread_mutex_lock(graphicsQueueMutex_ptr());
+    vkQueueWaitIdle(*graphicsQueue_ptr());
+    pthread_mutex_unlock(graphicsQueueMutex_ptr());
+    for (uint32_t i = 0; i < ds->swapchainImageCount; i++) {
+        if (ds->swapchainFramebuffers && ds->swapchainFramebuffers[i])
+            vkDestroyFramebuffer(device, ds->swapchainFramebuffers[i], NULL);
+        if (ds->swapchainImageViews && ds->swapchainImageViews[i])
+            vkDestroyImageView(device, ds->swapchainImageViews[i], NULL);
+        if (ds->renderFinishedSemaphores && ds->renderFinishedSemaphores[i])
+            vkDestroySemaphore(device, ds->renderFinishedSemaphores[i], NULL);
+    }
+    if (ds->inFlightFence) vkDestroyFence(device, ds->inFlightFence, NULL);
+    if (ds->imageAvailableSemaphore) vkDestroySemaphore(device, ds->imageAvailableSemaphore, NULL);
+    if (ds->swapchain) vkDestroySwapchainKHR(device, ds->swapchain, NULL);
+    if (ds->surface) vkDestroySurfaceKHR(*instance_ptr(), ds->surface, NULL);
+    $[if {$useGlfw} {expr {{if (ds->window) glfwDestroyWindow(ds->window);}}}]
+    free(ds->swapchainFramebuffers);
+    free(ds->swapchainImageViews);
+    free(ds->renderFinishedSemaphores);
+    free(ds);
+}
+
+$cc proc initDisplay {DisplayState* ds char* display uint32_t width uint32_t height uint32_t refreshRate} void {
     // Get drawing surface.
-    $[expr { $useGlfw ? {
+    $[if {$useGlfw} {expr {{
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         ds->window = glfwCreateWindow(width, height, "Folk", NULL, NULL);
-        FOLK_ENSURE(ds->window != NULL);
+        if (!ds->window) { FOLK_ERROR("Failed to create GLFW window"); }
         if (glfwCreateWindowSurface(*instance_ptr(), ds->window, NULL, &ds->surface) != VK_SUCCESS) {
             FOLK_ERROR("Failed to create GLFW window surface");
         }
-    } : [csubst {
+    }} } else {csubst {
+    {
         // Search through displays to find the one matching display name.
         // Pre-size a stack buffer to avoid the extra count-only probe (~60 ms on NVIDIA).
         VkDisplayKHR chosenDisplay = VK_NULL_HANDLE;
@@ -128,7 +150,6 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
             if (dispRes == VK_SUCCESS) {
                 displayProps = malloc(sizeof(VkDisplayPropertiesKHR) * (displayCount ? displayCount : 1));
                 if (displayProps == NULL) {
-                    free(ds);
                     FOLK_ERROR("Out of memory enumerating displays\n");
                 }
                 dispRes = vkGetPhysicalDeviceDisplayPropertiesKHR(
@@ -145,15 +166,14 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         }
         if (displayProps != stackProps) { free(displayProps); }
         if (chosenDisplay == VK_NULL_HANDLE) {
-            free(ds);
             FOLK_ERROR("Failed to find display '%s'\n", display);
         }
 
         // Search through modes to find one matching width, height, and refreshRate
         uint32_t modeCount;
-        vkGetDisplayModePropertiesKHR(physicalDevice, chosenDisplay, &modeCount, NULL);
-        VkDisplayModePropertiesKHR modeProps[modeCount];
-        vkGetDisplayModePropertiesKHR(physicalDevice, chosenDisplay, &modeCount, modeProps);
+        $[vktry {vkGetDisplayModePropertiesKHR(physicalDevice, chosenDisplay, &modeCount, NULL)}]
+        VkDisplayModePropertiesKHR modeProps[modeCount ? modeCount : 1];
+        $[vktry {vkGetDisplayModePropertiesKHR(physicalDevice, chosenDisplay, &modeCount, modeProps)}]
 
         int chosenMode = -1;
         for (uint32_t i = 0; i < modeCount; i++) {
@@ -166,7 +186,6 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
             }
         }
         if (chosenMode == -1) {
-            free(ds);
             FOLK_ERROR("Failed to find display mode on display '%s' "
                        "with width=%u height=%u refreshRate=%u\n",
                        display, width, height, refreshRate);
@@ -174,9 +193,9 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
 
         // Find a display plane that supports chosenDisplay.
         uint32_t planeCount;
-        vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physicalDevice, &planeCount, NULL);
-        VkDisplayPlanePropertiesKHR planeProps[planeCount];
-        vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physicalDevice, &planeCount, planeProps);
+        $[vktry {vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physicalDevice, &planeCount, NULL)}]
+        VkDisplayPlanePropertiesKHR planeProps[planeCount ? planeCount : 1];
+        $[vktry {vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physicalDevice, &planeCount, planeProps)}]
 
         uint32_t chosenPlane = UINT32_MAX;
         for (uint32_t p = 0; p < planeCount; p++) {
@@ -187,9 +206,9 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
             }
             // Check that this plane supports our display.
             uint32_t supportedCount;
-            vkGetDisplayPlaneSupportedDisplaysKHR(physicalDevice, p, &supportedCount, NULL);
-            VkDisplayKHR supported[supportedCount];
-            vkGetDisplayPlaneSupportedDisplaysKHR(physicalDevice, p, &supportedCount, supported);
+            $[vktry {vkGetDisplayPlaneSupportedDisplaysKHR(physicalDevice, p, &supportedCount, NULL)}]
+            VkDisplayKHR supported[supportedCount ? supportedCount : 1];
+            $[vktry {vkGetDisplayPlaneSupportedDisplaysKHR(physicalDevice, p, &supportedCount, supported)}]
             for (uint32_t s = 0; s < supportedCount; s++) {
                 if (supported[s] == chosenDisplay) {
                     chosenPlane = p;
@@ -200,7 +219,6 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         }
         fprintf(stderr, "chosenPlane for '%s': %u\n", display, chosenPlane);
         if (chosenPlane == UINT32_MAX) {
-            free(ds);
             FOLK_ERROR("Failed to find a display plane for display '%s'\n", display);
         }
 
@@ -212,15 +230,16 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         createInfo.alphaMode = VK_DISPLAY_PLANE_ALPHA_PER_PIXEL_BIT_KHR;
         createInfo.imageExtent = modeProps[chosenMode].parameters.visibleRegion;
         $[vktry {vkCreateDisplayPlaneSurfaceKHR(*instance_ptr(), &createInfo, NULL, &ds->surface)}]
-    }] }]
+    }
 
-    uint32_t presentQueueFamilyIndex; {
+    }}]
+
+    {
         VkBool32 presentSupport = 0;
-        vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, *graphicsQueueFamilyIndex_ptr(), ds->surface, &presentSupport);
+        $[vktry {vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, *graphicsQueueFamilyIndex_ptr(), ds->surface, &presentSupport)}]
         if (!presentSupport) {
-            fprintf(stderr, "Vulkan graphics queue family doesn't support presenting to surface\n"); exit(1);
+            FOLK_ERROR("Vulkan graphics queue family doesn't support presenting to surface");
         }
-        presentQueueFamilyIndex = *graphicsQueueFamilyIndex_ptr();
     }
 
     // Figure out capabilities/format/mode of physical device for surface.
@@ -229,18 +248,19 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
     uint32_t imageCount;
     VkSurfaceFormatKHR surfaceFormat;
     VkPresentModeKHR presentMode; {
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, ds->surface, &capabilities);
+        $[vktry {vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, ds->surface, &capabilities)}]
 
         if (capabilities.currentExtent.width != UINT32_MAX) {
             extent = capabilities.currentExtent;
         } else {
+            extent = (VkExtent2D) {width, height};
             $[expr { $useGlfw ? {
-                glfwGetFramebufferSize(ds->window, (int*) &extent.width, (int*) &extent.height);
-                if (capabilities.minImageExtent.width > extent.width) { extent.width = capabilities.minImageExtent.width; }
-                if (capabilities.maxImageExtent.width < extent.width) { extent.width = capabilities.maxImageExtent.width; }
-                if (capabilities.minImageExtent.height > extent.height) { extent.height = capabilities.minImageExtent.height; }
-                if (capabilities.maxImageExtent.height < extent.height) { extent.height = capabilities.maxImageExtent.height; }
+                if (ds->window) glfwGetFramebufferSize(ds->window, (int*) &extent.width, (int*) &extent.height);
             } : {} }]
+            if (capabilities.minImageExtent.width > extent.width) { extent.width = capabilities.minImageExtent.width; }
+            if (capabilities.maxImageExtent.width < extent.width) { extent.width = capabilities.maxImageExtent.width; }
+            if (capabilities.minImageExtent.height > extent.height) { extent.height = capabilities.minImageExtent.height; }
+            if (capabilities.maxImageExtent.height < extent.height) { extent.height = capabilities.maxImageExtent.height; }
         }
 
         imageCount = capabilities.minImageCount + 1;
@@ -249,22 +269,26 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         }
 
         uint32_t formatCount;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, ds->surface, &formatCount, NULL);
-        VkSurfaceFormatKHR formats[formatCount];
-        if (formatCount == 0) { fprintf(stderr, "No supported surface formats.\n"); exit(1); }
-        vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, ds->surface, &formatCount, formats);
-        surfaceFormat = formats[0]; // semi-arbitrary default
+        $[vktry {vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, ds->surface, &formatCount, NULL)}]
+        VkSurfaceFormatKHR formats[formatCount ? formatCount : 1];
+        if (formatCount == 0) { FOLK_ERROR("No supported surface formats"); }
+        $[vktry {vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, ds->surface, &formatCount, formats)}]
+        surfaceFormat = formats[0];
         for (int i = 0; i < formatCount; i++) {
             if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM) {
                 surfaceFormat = formats[i];
             }
         }
 
+        if (surfaceFormat.format != VK_FORMAT_B8G8R8A8_UNORM) {
+            FOLK_ERROR("Surface does not support render pass format VK_FORMAT_B8G8R8A8_UNORM");
+        }
+
         uint32_t presentModeCount;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, ds->surface, &presentModeCount, NULL);
-        VkPresentModeKHR presentModes[presentModeCount];
-        if (presentModeCount == 0) { fprintf(stderr, "No supported present modes.\n"); exit(1); }
-        vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, ds->surface, &presentModeCount, presentModes);
+        $[vktry {vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, ds->surface, &presentModeCount, NULL)}]
+        VkPresentModeKHR presentModes[presentModeCount ? presentModeCount : 1];
+        if (presentModeCount == 0) { FOLK_ERROR("No supported present modes"); }
+        $[vktry {vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, ds->surface, &presentModeCount, presentModes)}]
         presentMode = VK_PRESENT_MODE_FIFO_KHR; // guaranteed to be available
         for (int i = 0; i < presentModeCount; i++) {
             if (presentModes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
@@ -286,9 +310,6 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         createInfo.imageArrayLayers = 1;
         createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 
-        if (*graphicsQueueFamilyIndex_ptr() != presentQueueFamilyIndex) {
-            fprintf(stderr, "Graphics and present queue families differ\n"); exit(1);
-        }
         createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         createInfo.queueFamilyIndexCount = 0;
         createInfo.pQueueFamilyIndices = NULL;
@@ -302,21 +323,22 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
         $[vktry {vkCreateSwapchainKHR(device, &createInfo, NULL, &ds->swapchain)}]
     }
 
-    vkGetSwapchainImagesKHR(device, ds->swapchain, &ds->swapchainImageCount, NULL);
+    $[vktry {vkGetSwapchainImagesKHR(device, ds->swapchain, &ds->swapchainImageCount, NULL)}]
     VkImage swapchainImages[ds->swapchainImageCount];
     {
-        vkGetSwapchainImagesKHR(device, ds->swapchain, &ds->swapchainImageCount, swapchainImages);
-        ds->swapchainImageFormat = surfaceFormat.format;
+        $[vktry {vkGetSwapchainImagesKHR(device, ds->swapchain, &ds->swapchainImageCount, swapchainImages)}]
         ds->swapchainExtent = extent;
     }
 
-    VkImageView swapchainImageViews[ds->swapchainImageCount]; {
+    ds->swapchainImageViews = calloc(ds->swapchainImageCount, sizeof(VkImageView));
+    if (!ds->swapchainImageViews) { FOLK_ERROR("Out of memory initializing swapchain"); }
+    {
         for (size_t i = 0; i < ds->swapchainImageCount; i++) {
             VkImageViewCreateInfo createInfo = {0};
             createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             createInfo.image = swapchainImages[i];
             createInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            createInfo.format = ds->swapchainImageFormat;
+            createInfo.format = surfaceFormat.format;
             createInfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
             createInfo.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
             createInfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -326,18 +348,15 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
             createInfo.subresourceRange.levelCount = 1;
             createInfo.subresourceRange.baseArrayLayer = 0;
             createInfo.subresourceRange.layerCount = 1;
-            $[vktry {vkCreateImageView(device, &createInfo, NULL, &swapchainImageViews[i])}]
+            $[vktry {vkCreateImageView(device, &createInfo, NULL, &ds->swapchainImageViews[i])}]
         }
     }
 
-    if (ds->swapchainImageFormat != VK_FORMAT_B8G8R8A8_UNORM) {
-        FOLK_ERROR("Swapchain image format %d does not match pipeline render pass format (VK_FORMAT_B8G8R8A8_UNORM)\n", ds->swapchainImageFormat);
-    }
-
     // Set up framebuffers
-    ds->swapchainFramebuffers = (VkFramebuffer *) malloc(sizeof(VkFramebuffer) * ds->swapchainImageCount);
+    ds->swapchainFramebuffers = calloc(ds->swapchainImageCount, sizeof(VkFramebuffer));
+    if (!ds->swapchainFramebuffers) { FOLK_ERROR("Out of memory initializing swapchain"); }
     for (size_t i = 0; i < ds->swapchainImageCount; i++) {
-        VkImageView attachments[] = { swapchainImageViews[i] };
+        VkImageView attachments[] = { ds->swapchainImageViews[i] };
 
         VkFramebufferCreateInfo framebufferInfo = {0};
         framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
@@ -361,31 +380,34 @@ $cc proc initDisplay {char* display uint32_t width uint32_t height uint32_t refr
 
         $[vktry {vkCreateSemaphore(device, &semaphoreInfo, NULL, &ds->imageAvailableSemaphore)}]
         ds->renderFinishedSemaphores = calloc(ds->swapchainImageCount, sizeof(VkSemaphore));
+        if (!ds->renderFinishedSemaphores) { FOLK_ERROR("Out of memory initializing swapchain"); }
         for (uint32_t i = 0; i < ds->swapchainImageCount; i++) {
             $[vktry {vkCreateSemaphore(device, &semaphoreInfo, NULL, &ds->renderFinishedSemaphores[i])}]
         }
         $[vktry {vkCreateFence(device, &fenceInfo, NULL, &ds->inFlightFence)}]
     }
-
-    return ds;
 }
 $cc proc getDisplayWidth {DisplayState* ds} uint32_t { return ds->swapchainExtent.width; }
 $cc proc getDisplayHeight {DisplayState* ds} uint32_t { return ds->swapchainExtent.height; }
 
-$cc proc drawStart {DisplayState* ds} void {
-    currentDisplay = ds;
+$cc proc drawStart {DisplayState* ds} bool {
     VkCommandBuffer commandBuffer = getCommandBuffer();
 
-    vkResetFences(device, 1, &ds->inFlightFence);
-
-    VkResult acquireResult = vkAcquireNextImageKHR(device, ds->swapchain, UINT64_MAX,
+    // Mesa's KHR_display backend can misreport an expired acquire wait as
+    // SURFACE_LOST instead of TIMEOUT (thrd_timedout vs ETIMEDOUT). A short
+    // wait then tears down healthy displays during calibration redraws.
+    // Keep the wait bounded, but allow time for a frame under load.
+    VkResult acquireResult = vkAcquireNextImageKHR(device, ds->swapchain, 1000000000,
                                                    ds->imageAvailableSemaphore, VK_NULL_HANDLE,
                                                    &ds->imageIndex);
+    if (acquireResult == VK_TIMEOUT || acquireResult == VK_NOT_READY) return false;
     if (acquireResult != VK_SUCCESS && acquireResult != VK_SUBOPTIMAL_KHR) {
         FOLK_ERROR("Failed vkAcquireNextImageKHR: %s (%d)\n",
                    VkResultToString(acquireResult), acquireResult);
     }
 
+    currentDisplay = ds;
+    vkResetFences(device, 1, &ds->inFlightFence);
     vkResetCommandBuffer(commandBuffer, 0);
 
     VkCommandBufferBeginInfo beginInfo = {0};
@@ -411,6 +433,7 @@ $cc proc drawStart {DisplayState* ds} void {
 
     boundPipeline = VK_NULL_HANDLE;
     boundDescriptorSet = VK_NULL_HANDLE;
+    return true;
 }
 
 # Draw to the screen using pipeline `pipeline`. Each arg in `args`
@@ -489,8 +512,11 @@ $cc proc drawEnd {} void {
         submitInfo.pSignalSemaphores = signalSemaphores;
 
         pthread_mutex_lock(graphicsQueueMutex_ptr());
-        $[vktry {vkQueueSubmit(*graphicsQueue_ptr(), 1, &submitInfo, ds->inFlightFence)}]
+        VkResult submitResult = vkQueueSubmit(*graphicsQueue_ptr(), 1, &submitInfo, ds->inFlightFence);
         pthread_mutex_unlock(graphicsQueueMutex_ptr());
+        if (submitResult != VK_SUCCESS) {
+            FOLK_ERROR("Failed vkQueueSubmit: %s (%d)\n", VkResultToString(submitResult), submitResult);
+        }
     }
 
     {
@@ -508,15 +534,16 @@ $cc proc drawEnd {} void {
         pthread_mutex_lock(graphicsQueueMutex_ptr());
         VkResult presentResult = vkQueuePresentKHR(*presentQueue_ptr(), &presentInfo);
         pthread_mutex_unlock(graphicsQueueMutex_ptr());
+
+        // Wait for this display's submission to complete before we
+        // reuse the shared command buffer for the next display.
+        // Do this even if presentation failed, before unwinding the display.
+        vkWaitForFences(device, 1, &ds->inFlightFence, VK_TRUE, UINT64_MAX);
         if (presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR) {
             FOLK_ERROR("Failed vkQueuePresentKHR: %s (%d)\n",
                        VkResultToString(presentResult), presentResult);
         }
     }
-
-    // Wait for this display's submission to complete before we
-    // reuse the shared command buffer for the next display.
-    vkWaitForFences(device, 1, &ds->inFlightFence, VK_TRUE, UINT64_MAX);
 
     currentDisplay = NULL;
 }
@@ -550,16 +577,30 @@ set gpu [makeGpu $gpuLib $pipelineLib $drawLib]
 
 tracy setThreadName "gpu"
 
-# Track initialized displays: dict mapping display name -> DisplayState*
-set displays [dict create]
-set warnedMissing [dict create]
-set retryAfterMs [dict create]
+# Only the render thread owns DisplayState pointers. Folk sees dimensions.
+set displays {}
+set configuration {}
+set retryAt 0
+
+fn readyDisplays {} {
+    set available {}
+    foreach result [Query! $::thisNode has display /display/ with info /info/] {
+        dict set available $result(display) $result(info)
+    }
+    set ready {}
+    foreach result [Query! /someone/ wishes $::thisNode uses display /display/ with /...mode/] {
+        set name $result(display)
+        if {($name eq "glfw") != $useGlfw || ![dict exists $available $name]} continue
+        set mode $result(mode)
+        dict set ready $name [list $mode(width) $mode(height) $mode(refreshRate) [dict get $available $name]]
+    }
+    # Query order can change between frames without a mode or connector change.
+    set group {}
+    foreach name [lsort [dict keys $ready]] { lappend group $name [dict get $ready $name] }
+    return $group
+}
 
 set kGpu [tracy makeString "gpu"]
-set kLatency [tracy makeString "latency"]
-set kQuadCount [tracy makeString "quadCount"]
-set kRegionCount [tracy makeString "regionCount"]
-set kDrawCount [tracy makeString "drawCount"]
 
 fn QueryAllFns! {} {
     set fns [dict create]
@@ -616,6 +657,7 @@ When /wisher/ wishes the GPU compiles pipeline /name/ /source/ {
 }
 
 set missingPipelines [dict create]
+try {
 while true {
     # Advance texture retirement once per frame, then run canvas redraw work.
     $gpuTextureLib beginTextureFrame
@@ -641,7 +683,7 @@ while true {
             }
             dict unset missingPipelines $name
 
-            set pipeline [dict get $pipelines [dict get $result name]]
+            set pipeline [dict get $pipelines $name]
 
             set options [dict get $result options]
             set layer [dict getdef $options layer 0]
@@ -662,40 +704,34 @@ while true {
         }
     }
 
-    # Query active displays; init new ones once enumerated (retrying if initially absent).
-    set useDisplays [Query! /someone/ wishes $::thisNode uses display /display/ with /...displayOpts/]
-    set nowMs [clock milliseconds]
-    foreach result $useDisplays {
-        set display [dict get $result display]
-        set displayOpts [dict get $result displayOpts]
-        if {$useGlfw && $display ne "glfw"} { continue }
-        if {!$useGlfw && $display eq "glfw"} { continue }
-
-        if {![dict exists $displays $display]} {
-            if {[llength [Query! $::thisNode has display $display with /...any/]] == 0} {
-                if {![dict exists $warnedMissing $display]} {
-                    puts stderr "gpu/draw: Display '$display' is wished but not enumerated; waiting"
-                    dict set warnedMissing $display true
-                }
-                continue
-            }
-            if {[dict exists $retryAfterMs $display] && $nowMs < [dict get $retryAfterMs $display]} {
-                continue
-            }
+    set ready [readyDisplays]
+    if {$ready ne $configuration || ($retryAt && [clock milliseconds] >= $retryAt)} {
+        # NVIDIA KHR_display can mirror flips at 30 Hz if we create a swapchain
+        # while another output presents. Close the entire group before opening any
+        # replacement, including when retrying a previously failed output.
+        set previous [dict keys $displays]
+        dict for {name ds} $displays { $drawLib closeDisplay $ds }
+        set displays {}
+        set configuration $ready
+        set retryAt 0
+        dict for {name spec} $ready {
+            lassign $spec width height refreshRate
+            set ds {}
             try {
-                set ds [$drawLib initDisplay $display \
-                            $displayOpts(width) $displayOpts(height) \
-                            $displayOpts(refreshRate)]
+                set ds [$drawLib newDisplay]
+                $drawLib initDisplay $ds $name $width $height $refreshRate
             } on error e {
-                puts stderr "gpu/draw: Failed to init display '$display': $e; retrying in 1s"
-                dict set retryAfterMs $display [expr {$nowMs + 1000}]
+                if {$ds ne ""} { $drawLib closeDisplay $ds }
+                puts stderr "gpu/draw: Failed to init '$name': $e; retrying in 1s"
+                set retryAt [expr {[clock milliseconds] + 1000}]
                 continue
             }
-            dict unset warnedMissing $display
-            dict unset retryAfterMs $display
-            dict set displays $display $ds
-            Assert! display $display has width [$drawLib getDisplayWidth $ds] \
-                height [$drawLib getDisplayHeight $ds]
+            dict set displays $name $ds
+            Hold! -key [list display-dims $name] Claim display $name has width \
+                [$drawLib getDisplayWidth $ds] height [$drawLib getDisplayHeight $ds]
+        }
+        foreach name $previous {
+            if {![dict exists $displays $name]} { Hold! -key [list display-dims $name] {} }
         }
     }
 
@@ -703,29 +739,40 @@ while true {
     # before we record display command buffers.
     $gpuTextureLib drainDeferredTextureOps
 
-    # Draw to each active display.
     dict for {displayName ds} $displays {
-        $gpu drawStart $ds
+        try {
+            if {![$gpu drawStart $ds]} continue
 
-        set drawCount 0
-        foreach layer [lsort -real [dict keys $displayList]] {
-            set layerDisplayList [dict get $displayList $layer]
-            # Keep overlapping canvases in the same order every frame.
-            foreach entry [lsort -index 0 $layerDisplayList] {
-                set displayCommand [lindex $entry 1]
-                incr drawCount
-                try { {*}$displayCommand } \
-                    on error e { puts stderr [errorInfo $e] }
+            foreach layer [lsort -real [dict keys $displayList]] {
+                set layerDisplayList [dict get $displayList $layer]
+                # Keep overlapping canvases in the same order every frame.
+                foreach entry [lsort -index 0 $layerDisplayList] {
+                    set displayCommand [lindex $entry 1]
+                    try { {*}$displayCommand } \
+                        on error e { puts stderr [errorInfo $e] }
+                }
             }
-        }
 
-        $gpu drawEnd
+            $gpu drawEnd
+        } on error e {
+            puts stderr "gpu/draw: $displayName: $e; retrying in 1 second"
+            $drawLib closeDisplay $ds
+            dict unset displays $displayName
+            Hold! -key [list display-dims $displayName] {}
+            set retryAt [expr {[clock milliseconds] + 1000}]
+        }
     }
 
     tracy frameMarkNamed $kGpu
 
     if {$useGlfw} { $drawLib poll }
     if {[dict size $displays] == 0} { sleep 0.05 }
+}
+} finally {
+    dict for {name ds} $displays {
+        $drawLib closeDisplay $ds
+        Hold! -key [list display-dims $name] {}
+    }
 }
 
 }
