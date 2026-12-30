@@ -245,6 +245,19 @@ void HoldStatementGlobally(const char *key, double version,
         statementRelease(db, stmt);
     }
 }
+static int ClearHoldsFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
+    if (argc != 3 || strcmp(Jim_String(argv[1]), "-on") != 0) {
+        Jim_WrongNumArgs(interp, 1, argv, "-on owner");
+        return JIM_ERR;
+    }
+    Jim_Obj* owner = Jim_NewListObj(interp, argv + 2, 1);
+    Jim_IncrRefCount(owner);
+    size_t count = dbClearHolds(db, Jim_String(owner));
+    Jim_DecrRefCount(interp, owner);
+    Jim_SetResultInt(interp, count);
+    return JIM_OK;
+}
+
 static int HoldStatementGloballyFunc(Jim_Interp *interp, int argc, Jim_Obj *const *argv) {
     ENSURE(argc == 8 || argc == 9);
 
@@ -738,6 +751,7 @@ void interpBoot(void) {
 
     Jim_CreateCommand(interp, "Assert!", AssertFunc, NULL, NULL);
     Jim_CreateCommand(interp, "Retract!", RetractFunc, NULL, NULL);
+    Jim_CreateCommand(interp, "ClearHolds!", ClearHoldsFunc, NULL, NULL);
     Jim_CreateCommand(interp, "HoldStatementGlobally!", HoldStatementGloballyFunc, NULL, NULL);
 
     Jim_CreateCommand(interp, "NotifyImpl", NotifyFunc, NULL, NULL);

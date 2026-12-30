@@ -1817,6 +1817,38 @@ Statement* dbHoldStatement(Db* db,
     }
 }
 
+size_t dbClearHolds(Db* db, const char* owner) {
+    size_t len = strlen(owner);
+    StatementRef* removed = NULL;
+
+    // Hold! serializes [list $on {*}$key]. Match the whole first word,
+    // including the case where there is no key. shdel swaps in the last
+    // entry, so visit the table backwards.
+    mutexLock(&db->holdsMutex);
+    for (ptrdiff_t i = shlen(db->holds); i > 0; i--) {
+        Hold* hold = &db->holds[i - 1];
+        const char* key = hold->key;
+        if (strncmp(key, owner, len) == 0 && (key[len] == '\0' || key[len] == ' ')) {
+            arrput(removed, hold->statement);
+            shdel(db->holds, key);
+        }
+    }
+    mutexUnlock(&db->holdsMutex);
+
+    // Drop one parent per key. Other holds may share the same statement,
+    // and removing its last parent can run cleanup that takes more holds.
+    size_t count = arrlenu(removed);
+    for (size_t i = 0; i < count; i++) {
+        Statement* stmt = statementAcquire(db, removed[i]);
+        if (stmt) {
+            statementDecrParentCountAndMaybeRemoveSelf(db, stmt);
+            statementRelease(db, stmt);
+        }
+    }
+    arrfree(removed);
+    return count;
+}
+
 bool dbHoldHasQueuedReactions(Db* db, const char* key) {
     mutexLock(&db->holdsMutex);
     Hold* hold = shgetp_null(db->holds, key);

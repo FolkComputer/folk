@@ -210,6 +210,8 @@ Statement* dbHoldStatement(Db* db,
                            const char* sourceFileName, int sourceLineNumber,
                            Destructor* destructor, Match* inheritDestructorsFromMatch,
                            StatementRef* outOldStatement);
+// owner is the canonical one-element Tcl list used by Hold!
+size_t dbClearHolds(Db* db, const char* owner);
 bool dbHoldHasQueuedReactions(Db* db, const char* key);
 
 #endif
